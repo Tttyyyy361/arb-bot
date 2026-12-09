@@ -8,12 +8,23 @@
 #   ./install.sh --reset-password   重新生成面板密码
 #   ./install.sh --uninstall        停掉并删除 systemd 服务（data/ 不动）
 #
-# 需要：Linux x86_64、Python 3.10 以上（Ubuntu 22.04+ / Debian 12+ 自带）。
+# 需要：x86_64 的 Linux 服务器（Ubuntu 22.04 / 24.04 / 26.04、Debian 12 / 13 实测过）。
+# Python 不用系统的：安装器自己下一份固定版本的放在 lib/ 里，所以系统自带哪个版本的 Python 都没关系。
 set -euo pipefail
 cd "$(dirname "$0")"
 DIR="$(pwd)"
 umask 077
 
+# 安装时下载的两个二进制都是固定版本 + 固定 SHA-256（= GitHub release 的资产摘要），对不上就不装。
+# Python：独立版 CPython（astral-sh/python-build-standalone 的官方 release，uv 用的就是这一套）。
+PYTHON_VERSION="3.11.18"
+PYTHON_BUILD="20261201"
+PYTHON_SHA256="7fd4150a294393de06f419a5b4f4b76ade73ca6f8e976efc3363e7fe5a2044b2"
+PYTHON_FILE="cpython-${PYTHON_VERSION}%2B${PYTHON_BUILD}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+PYTHON_URLS="https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON_BUILD}/${PYTHON_FILE}
+https://releases.astral.sh/github/python-build-standalone/releases/download/${PYTHON_BUILD}/${PYTHON_FILE}"
+PY_HOME="lib/python-${PYTHON_VERSION}"
+# Lighter 官方签名库（elliottech/lighter-go 的 release）。
 SIGNER_VERSION="v1.0.16"
 SIGNER_SHA256="94e528bfd965801de24a5feb7fd63730c120455bce0989b7c54abb62c9d6e69e"
 SIGNER_URL="https://github.com/elliottech/lighter-go/releases/download/${SIGNER_VERSION}/lighter-signer-linux-amd64.so"
@@ -40,7 +51,7 @@ while [ $# -gt 0 ]; do
     --no-service) WANT_SERVICE=0 ;;
     --reset-password) RESET_PW=1 ;;
     --uninstall) UNINSTALL=1 ;;
-    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) fail "不认识的参数：$1（./install.sh --help 看用法）" ;;
   esac
   shift
@@ -73,56 +84,76 @@ if [ "$UNINSTALL" = 1 ]; then
   exit 0
 fi
 
-# ---------------------------------------------------------------- Python
-apt_install() {
-  command -v apt-get >/dev/null 2>&1 || return 1
-  say "用 apt 安装：$*"
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || return 1
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null 2>&1 || return 1
-}
-find_python() {
-  local candidate
-  for candidate in "${PYTHON:-}" python3 python3.13 python3.12 python3.11 python3.10; do
-    [ -n "$candidate" ] || continue
-    command -v "$candidate" >/dev/null 2>&1 || continue
-    if "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
-      command -v "$candidate"
-      return 0
-    fi
-  done
-  return 1
-}
-PY="$(find_python || true)"
-if [ -z "$PY" ]; then
-  apt_install python3 python3-venv || true
-  PY="$(find_python || true)"
-fi
-[ -n "$PY" ] || fail "找不到 Python 3.10 以上。建议用 Ubuntu 22.04 / 24.04 或 Debian 12 的服务器（系统自带），或者自己装好后用 PYTHON=/路径/python3 ./install.sh"
+# ---------------------------------------------------------------- 系统要求、缺的小工具
+[ "$(uname -s)-$(uname -m)" = "Linux-x86_64" ] \
+  || fail "只支持 x86_64（Intel / AMD）的 Linux 服务器，这台是 $(uname -s)-$(uname -m)。换一台 x86_64 的再装"
+getconf GNU_LIBC_VERSION >/dev/null 2>&1 \
+  || fail "这个系统用的不是 glibc（Alpine 之类），装不了。换 Ubuntu 或 Debian"
 
-make_venv() { rm -rf .venv; "$PY" -m venv .venv >/dev/null 2>&1 && [ -x .venv/bin/python ] && .venv/bin/python -m pip --version >/dev/null 2>&1; }
-venv_ok() { [ -x .venv/bin/python ] && .venv/bin/python -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null && .venv/bin/python -m pip --version >/dev/null 2>&1; }
-if ! venv_ok; then
-  say "建虚拟环境 .venv（$("$PY" -V 2>&1)）"
-  if ! make_venv; then
-    PYVER="$("$PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
-    apt_install "python${PYVER}-venv" || apt_install python3-venv || true
-    make_venv || fail "建虚拟环境失败。Ubuntu / Debian 上先运行：apt install -y python3-venv，再重跑 ./install.sh"
+need() {   # need 命令 包名…：没有这个命令就用 apt 装（一般的云服务器镜像都自带，用不到）
+  local cmd="$1"; shift
+  command -v "$cmd" >/dev/null 2>&1 && return 0
+  if command -v apt-get >/dev/null 2>&1 && [ "$SUDO" != none ]; then
+    say "用 apt 安装：$*"
+    as_root env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 update -qq >/dev/null 2>&1 || true
+    as_root env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq "$@" >/dev/null 2>&1 || true
   fi
+  command -v "$cmd" >/dev/null 2>&1 || fail "需要 ${cmd}，自动安装没成功。手动装好（apt install -y $*）再重跑 ./install.sh"
+}
+need curl curl ca-certificates
+need tar tar gzip
+need sha256sum coreutils
+
+# ---------------------------------------------------------------- Python（自带一份，不用系统的）
+rm -rf lib/.dl.* 2>/dev/null || true
+py_ok() { [ -x "${PY_HOME}/bin/python3" ] && [ "$("${PY_HOME}/bin/python3" -c 'import platform; print(platform.python_version())' 2>/dev/null)" = "$PYTHON_VERSION" ]; }
+if ! py_ok; then
+  say "下载 Python ${PYTHON_VERSION}（独立的一份，放在 lib/ 里，不动系统的 Python）"
+  PY_TMP="$(mktemp -d "${DIR}/lib/.dl.XXXXXX")"
+  PY_GOT=0
+  for url in $PYTHON_URLS; do
+    if curl -fL --retry 2 -sS -o "${PY_TMP}/python.tar.gz" "$url"; then PY_GOT=1; break; fi
+  done
+  [ "$PY_GOT" = 1 ] || { rm -rf "$PY_TMP"; fail "Python 下载失败（服务器连不上 GitHub？），重跑一次"; }
+  if ! echo "${PYTHON_SHA256}  ${PY_TMP}/python.tar.gz" | sha256sum -c --status; then
+    rm -rf "$PY_TMP"
+    fail "Python 安装包的 SHA-256 和登记的官方值对不上，已删除。重跑一次；还不行就别装"
+  fi
+  tar -xzf "${PY_TMP}/python.tar.gz" -C "$PY_TMP" || { rm -rf "$PY_TMP"; fail "Python 解压失败（磁盘满了？）"; }
+  rm -rf "$PY_HOME"
+  mv "${PY_TMP}/python" "$PY_HOME"
+  rm -rf "$PY_TMP"
+  py_ok || fail "下载的 Python 在这台机器上跑不起来（系统太老？需要 glibc 2.17 以上）"
+  echo "    SHA-256 校验通过"
 fi
 
-say "装依赖（版本和 SHA-256 都锁定在 requirements.txt 里，对不上就不装）"
-.venv/bin/python -m pip install --disable-pip-version-check -q --require-hashes -r requirements.txt \
-  || fail "依赖没装上（网络问题就重跑一次；哈希对不上说明下载到的包和锁定的不一样，不要绕过）"
+REQ_SHA="$(sha256sum requirements.txt | cut -d' ' -f1)"
+venv_ok() {
+  [ -x .venv/bin/python ] \
+    && [ "$(.venv/bin/python -c 'import platform; print(platform.python_version())' 2>/dev/null)" = "$PYTHON_VERSION" ] \
+    && [ "$(cat .venv/.requirements.sha256 2>/dev/null)" = "$REQ_SHA" ]
+}
+if venv_ok; then
+  say "Python ${PYTHON_VERSION} 和依赖已在（和锁定文件一致）"
+else
+  say "装依赖（版本和 SHA-256 都锁定在 requirements.txt 里，对不上就不装）"
+  rm -rf .venv
+  "${PY_HOME}/bin/python3" -m venv .venv || fail "建虚拟环境失败"
+  .venv/bin/python -m pip install --disable-pip-version-check --no-cache-dir -q \
+      --require-hashes --only-binary :all: -r requirements.txt \
+    || fail "依赖没装上（网络问题就重跑一次；哈希对不上说明下载到的包和锁定的不一样，不要绕过）"
+  printf '%s\n' "$REQ_SHA" > .venv/.requirements.sha256
+fi
+for old in lib/python-*; do                      # 升级后清掉旧版本的 Python
+  if [ -d "$old" ] && [ "$old" != "$PY_HOME" ]; then rm -rf "$old"; fi
+done
 
 # ---------------------------------------------------------------- Lighter 官方签名库
 check_signer() { [ -f "$SIGNER_PATH" ] && echo "${SIGNER_SHA256}  ${SIGNER_PATH}" | sha256sum -c --status; }
 if check_signer; then
   say "Lighter 官方签名库已在（${SIGNER_VERSION}，SHA-256 校验通过）"
-elif [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
-  say "这台机器是 $(uname -s)-$(uname -m)：Lighter 官方签名库这里只配了 Linux x86_64 版。纸面能跑，实盘跑不了。"
 else
   say "下载 Lighter 官方签名库 ${SIGNER_VERSION}（elliottech/lighter-go 的 release）"
-  command -v curl >/dev/null 2>&1 || apt_install curl ca-certificates || fail "需要 curl"
   curl -fL --retry 3 -sS -o "${SIGNER_PATH}.part" "$SIGNER_URL" || fail "签名库下载失败，重跑一次"
   mv "${SIGNER_PATH}.part" "$SIGNER_PATH"
   if ! check_signer; then
@@ -131,7 +162,9 @@ else
   fi
   echo "    SHA-256 校验通过"
 fi
-chmod 755 lib; chmod 644 "$SIGNER_PATH" 2>/dev/null || true
+chmod 755 lib; chmod 644 "$SIGNER_PATH"
+.venv/bin/python -c "import sys; sys.path.insert(0, '.'); from hedgebot.lighter_signer import LighterSigner; LighterSigner.load('${SIGNER_PATH}')" \
+  || fail "Lighter 签名库在这台机器上加载不了（上面是原因）"
 
 # ---------------------------------------------------------------- 面板：证书、密码
 PUBLIC_IP=""
@@ -140,7 +173,7 @@ if [ "$MODE" = public ]; then
   case "$PUBLIC_IP" in *[!0-9a-fA-F.:]*|'') PUBLIC_IP="$(hostname -I 2>/dev/null | awk '{print $1}')" ;; esac
   if [ ! -s data/tls/cert.pem ] || [ ! -s data/tls/key.pem ]; then
     say "生成面板的 HTTPS 证书（自签，10 年）"
-    command -v openssl >/dev/null 2>&1 || apt_install openssl || fail "需要 openssl"
+    need openssl openssl
     mkdir -p data/tls; chmod 700 data/tls
     SAN="DNS:localhost,IP:127.0.0.1"
     [ -n "$PUBLIC_IP" ] && SAN="${SAN},IP:${PUBLIC_IP}"

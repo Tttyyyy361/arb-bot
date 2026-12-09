@@ -237,7 +237,7 @@ ol{margin:6px 0 0 18px;padding:0;color:#aab4c3}
 <div><label>同步窗口（毫秒）</label><input data-k="sync_ms"></div>
 <div><label>限价保护（bp）</label><input data-k="slippage_bp"></div>
 </div>
-<label><input type="checkbox" data-k="lag_guard">防假同步（Entropy 行情慢约 0.2 秒，按交易所时间戳对齐后信号也成立才下单）</label>
+<label><input type="checkbox" data-k="lag_guard">防假同步（Entropy 行情到手已经慢了 0.2～0.4 秒，按交易所时间戳对齐后信号也成立才下单）</label>
 <div class="row">
 <div><label>基准样本数（启动先采这么多个）</label><input data-k="baseline_samples"></div>
 <div><label>采样间隔（毫秒）</label><input data-k="baseline_interval_ms"></div>
