@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import unittest
 from decimal import Decimal
 
@@ -8,7 +9,8 @@ from helpers import book, make_pair
 from hedgebot.brokers import (FILLED, HL, LT, PARTIAL, REJECTED, UNFILLED, UNKNOWN, PaperBroker, venue_min_ok,
                               venue_qty)
 from hedgebot.hl_broker import classify_order_reply, parse_order_status
-from hedgebot.lighter_broker import _Fills, classify_send
+from hedgebot.config import LighterConfig
+from hedgebot.lighter_broker import LighterBroker, _Fills, classify_send
 
 US = 710_001
 
@@ -113,6 +115,51 @@ class LighterFillsTest(unittest.TestCase):
         self.assertEqual(fills.total(5, 15, False, 0)[0], Decimal("0.4"))
         fills.record(None)
         fills.record("nonsense")
+
+
+class LighterBudgetTest(unittest.IsolatedAsyncioTestCase):
+    """Lighter RH 标准账户：REST 一共 60 个 / 分钟（sendTx 也算）、下单 40 笔 / 分钟。额度不够就说没准备好，上层不发单。"""
+
+    def make(self):
+        broker = LighterBroker(LighterConfig(account_index=7, api_key_index=3, api_private_key="cd" * 40),
+                               {"NVDA": make_pair()})
+        broker._nonce, broker._nonce_dirty = 12, False
+        return broker
+
+    async def test_ready_needs_a_clean_nonce(self):
+        broker = self.make()
+        self.assertEqual(broker.why_not_ready(), "")
+        broker._nonce_dirty = True
+        self.assertIn("nonce", broker.why_not_ready())
+        broker._nonce_dirty = False
+        async with broker._tx_lock:
+            self.assertIn("上一笔", broker.why_not_ready())
+
+    async def test_request_budget_keeps_room_for_one_order_and_its_confirmation(self):
+        broker = self.make()
+        self.assertEqual((broker.rest_limit, broker.tx_limit, broker.headroom()), (60, 40, 60))
+        for _ in range(50):
+            broker._spend()
+        self.assertEqual((broker.why_not_ready(), broker.headroom()), ("", 10))
+        broker._spend()
+        self.assertIn("限频额度", broker.why_not_ready())
+        broker._requests.clear()
+        for _ in range(38):
+            broker._spend(tx=True)
+        self.assertEqual(broker.why_not_ready(), "")
+        broker._spend(tx=True)
+        self.assertIn("已经下了 39 笔", broker.why_not_ready())
+
+    async def test_budget_rolls_over_after_a_minute_and_429_backs_off(self):
+        broker = self.make()
+        old = time.monotonic() - 61
+        broker._requests.extend([old] * 60)
+        broker._txs.extend([old] * 40)
+        self.assertEqual((broker.why_not_ready(), broker.headroom()), ("", 60))
+        broker._limited()
+        self.assertIn("刚被限频", broker.why_not_ready())
+        self.assertEqual(broker.headroom(), 0)
+        self.assertEqual(broker.stats["rate_limited"], 1)
 
 
 class PaperBrokerTest(unittest.IsolatedAsyncioTestCase):

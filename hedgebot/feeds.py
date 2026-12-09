@@ -132,6 +132,7 @@ class LighterFeed:
                     self.stats.resubscribes += 1
                     await ws.send(json.dumps({"type": "unsubscribe", "channel": f"order_book/{resub}"}))
                     await ws.send(json.dumps({"type": "subscribe", "channel": f"order_book/{resub}"}))
+                await asyncio.sleep(0)      # 让出事件循环：刚才要是触发了下单，请求现在就写出去
 
     def _handle(self, text: str, recv_ns: int) -> Optional[str]:
         """处理一条消息。返回需要重订的 market_id（丢了增量），否则 None。"""
@@ -262,6 +263,7 @@ class HyperliquidFeed:
                     self.stats.messages += 1
                     self.stats.last_msg_ns = recv_ns
                     self._handle(text, recv_ns, now)
+                    await asyncio.sleep(0)  # 让出事件循环：刚才要是触发了下单，请求现在就写出去
                 elif now - last_any > self.IDLE:
                     raise RuntimeError(f"{self.IDLE:.0f} 秒没收到任何消息（含 pong）")
                 if now - last_ping >= self.PING_EVERY:

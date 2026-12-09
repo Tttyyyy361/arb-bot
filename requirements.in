@@ -1,0 +1,7 @@
+# 直接依赖。改了之后重新生成带哈希的锁定文件：
+#   uv pip compile requirements.in --universal --python-version 3.10 --generate-hashes -o requirements.txt
+aiohttp        # 面板 + REST
+websockets     # 两家的行情 / 成交推送
+msgpack        # Hyperliquid 签名（action 的编码）
+coincurve      # Hyperliquid 签名（secp256k1）
+pycryptodome   # Hyperliquid 签名（keccak256）

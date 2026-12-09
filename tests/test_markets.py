@@ -140,5 +140,31 @@ class PairingTest(unittest.TestCase):
         self.assertGreater(pair.min_order_usd(129.0), 10)
 
 
+class LighterStatusTest(unittest.TestCase):
+    def rows(self, **change):
+        row = {"market_id": 15, "status": "active", "is_frozen": False, "open_interest": "41776",
+               "open_interest_limit": "376648", "market_config": {"force_reduce_only": False}}
+        row.update(change)
+        return {"order_book_details": [row]}
+
+    def test_orders_that_would_be_refused_are_known_in_advance(self):
+        from helpers import make_pair
+        from hedgebot.markets import lighter_market_blocks
+        pairs = {"NVDA": make_pair("NVDA", market_id=15)}
+        self.assertEqual(lighter_market_blocks(self.rows(), pairs), ({}, {}))
+        no_trade, no_open = lighter_market_blocks(self.rows(status="inactive"), pairs)
+        self.assertEqual((list(no_trade), no_open), (["NVDA"], {}))
+        no_trade, no_open = lighter_market_blocks(self.rows(is_frozen=True), pairs)
+        self.assertEqual(list(no_trade), ["NVDA"])
+        no_trade, no_open = lighter_market_blocks(self.rows(market_config={"force_reduce_only": True}), pairs)
+        self.assertEqual((no_trade, list(no_open)), ({}, ["NVDA"]))
+        self.assertIn("只允许减仓", no_open["NVDA"])
+        no_trade, no_open = lighter_market_blocks(self.rows(open_interest="370000"), pairs)       # 离上限不到 3%
+        self.assertIn("上限", no_open["NVDA"])
+        no_trade, no_open = lighter_market_blocks({"order_book_details": []}, pairs)               # 合约下架了
+        self.assertEqual(list(no_trade), ["NVDA"])
+        self.assertEqual(lighter_market_blocks({"code": 500}, pairs), ({}, {}))                    # 读不懂：不下结论
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -87,6 +87,7 @@ class LtMarket:
     min_imf: int             # 最低初始保证金率（万分之一）→ 最大杠杆 = 10000 / min_imf
     taker_fee: Decimal
     last_px: Optional[float] = None
+    only_isolated: bool = False      # market_config.market_margin_mode == 1：这个合约只允许逐仓
 
     @property
     def max_leverage(self) -> int:
@@ -289,6 +290,7 @@ async def fetch_lighter_markets(session: aiohttp.ClientSession, base_url: str = 
                 min_imf=int(row.get("min_initial_margin_fraction") or 10_000),
                 taker_fee=Decimal(str(row.get("taker_fee") or "0")),
                 last_px=float(last) if last else None,
+                only_isolated=(row.get("market_config") or {}).get("market_margin_mode") == 1,
             )
         except (KeyError, ValueError, ArithmeticError) as error:
             log.warning("Lighter 市场 %s 字段读不懂，跳过：%s", row.get("symbol"), error)
@@ -297,6 +299,46 @@ async def fetch_lighter_markets(session: aiohttp.ClientSession, base_url: str = 
     if not out:
         raise RuntimeError("Lighter RH 没有活跃永续")
     return out
+
+
+def lighter_market_blocks(details: Any, pairs: Dict[str, "Pair"],
+                          oi_headroom: float = 0.03) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """看 Lighter 的 orderBookDetails，找出现在下单会被拒的合约（被拒 = 另一条腿成交了就是单腿）。
+
+    返回 (不能交易, 不能开仓)：
+      不能交易：合约不在列表里了 / 不是 active / 被冻结 —— 开仓平仓都别发。
+      不能开仓：只允许减仓、或者总持仓量离上限不到 3% —— 新开仓会被拒，平仓不受影响。
+    """
+    rows = details.get("order_book_details") if isinstance(details, dict) else None
+    no_trade: Dict[str, str] = {}
+    no_open: Dict[str, str] = {}
+    if not isinstance(rows, list):
+        return no_trade, no_open
+    by_id: Dict[int, Dict[str, Any]] = {}
+    for row in rows:
+        try:
+            by_id[int(row["market_id"])] = row
+        except (KeyError, TypeError, ValueError):
+            continue
+    for symbol, pair in pairs.items():
+        row = by_id.get(pair.lt.market_id)
+        if row is None:
+            no_trade[symbol] = "Lighter 的市场列表里没有这个合约了"
+            continue
+        if row.get("status") != "active" or row.get("is_frozen") is True:
+            no_trade[symbol] = "Lighter 这个合约现在停了（不是 active 或被冻结）"
+            continue
+        if (row.get("market_config") or {}).get("force_reduce_only"):
+            no_open[symbol] = "Lighter 这个合约现在只允许减仓，交易所不收新开仓单"
+            continue
+        try:
+            oi = Decimal(str(row["open_interest"]))
+            limit = Decimal(str(row["open_interest_limit"]))
+        except (KeyError, ValueError, ArithmeticError):
+            continue
+        if limit > 0 and oi >= limit * Decimal(str(1 - oi_headroom)):
+            no_open[symbol] = "Lighter 这个合约的总持仓量快到上限了，交易所会拒新开仓单"
+    return no_trade, no_open
 
 
 @dataclass

@@ -13,7 +13,11 @@
         没成交 / 只成交一部分只有这条路能确认。
   标准账户（0 手续费）的吃单在 sendTx 之后约 0.3 秒才撮合（交易所给 0 费率账户的固定延迟）。
 - 读账户、读 nonce 是公开接口；读订单、读费率要鉴权 token（签名库生成，10 分钟有效）。
-- Lighter RH 按 IP 限频很紧：行情全走 WebSocket，REST 只在下单 / 确认 / 对账时用。
+- 限频（官方文档 Rate Limits → Lighter on Robinhood Chain）：标准账户**所有 REST 请求加起来每分钟 60 个**
+  （sendTx 也算在里面），另外下单类交易每分钟 40 笔。超了回 429 —— 要是正好是对冲的那条腿被 429，就成单腿了。
+  所以这里自己记账：额度不够留给「一张单 + 它的确认」时，`why_not_ready()` 直接说没准备好，上层就不发这一对单。
+  行情全走 WebSocket，REST 只在下单 / 确认 / 对账时用。
+- 下单走一条专用的、一直保持热着的连接（和查询分开）：信号来了不用等握手，也不会排在某个查询后面。
 """
 from __future__ import annotations
 
@@ -21,8 +25,9 @@ import asyncio
 import json
 import logging
 import time
+from collections import deque
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import aiohttp
 import websockets
@@ -40,6 +45,12 @@ log = logging.getLogger("hedgebot.lighter")
 NO_LIQUIDITY = {"canceled", "canceled-not-enough-liquidity", "canceled-too-much-slippage", "canceled-expired",
                 "canceled-ioc"}
 MAX_CLIENT_INDEX = (1 << 48) - 1
+
+# 限频（滚动 60 秒）。标准账户：REST 一共 60 个 / 分钟、下单类交易 40 笔 / 分钟。
+# 付费档（plus / premium）读请求按权重算、下单另有几千笔的额度，这里给一个远低于官方上限的保守数。
+LIMITS = {"standard": (60, 40)}
+LIMITS_PAID = (200, 600)
+ORDER_RESERVE = 10        # 发一张单要留的额度：sendTx 1 个 + 最坏情况下查订单终态、重读 nonce、读持仓
 
 
 def classify_send(status: int, body: Optional[bytes], expected_hash: str) -> Tuple[str, str]:
@@ -185,6 +196,12 @@ class LighterBroker(Broker):
         self._prepared: Dict[str, Tuple[int, int]] = {}
         self._account_cache: Tuple[float, Optional[Dict[str, Any]]] = (0.0, None)
         self._last_send_at = 0.0
+        self._order_session: Optional[aiohttp.ClientSession] = None
+        self.tier = "standard"
+        self.rest_limit, self.tx_limit = LIMITS["standard"]
+        self._requests: Deque[float] = deque()      # 最近 60 秒里发出的 REST 请求（含 sendTx、WS 建连）
+        self._txs: Deque[float] = deque()           # 最近 60 秒里的 sendTx
+        self._limited_until = 0.0                   # 被 429 之后歇到什么时候
         self.stats = {"orders": 0, "unknown": 0, "rate_limited": 0, "last_error": ""}
 
     # ---------------------------------------------------------------- 连接
@@ -196,8 +213,11 @@ class LighterBroker(Broker):
             self.signer.create_client(self.cfg.api_private_key, self.chain_id, self.key_index, self.account)
         except SignerError as error:
             raise BrokerError(str(error))
+        agent = {"User-Agent": "lighter-entropy-hedge/0.2"}
         self._session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=8, keepalive_timeout=75),
-                                              headers={"User-Agent": "lighter-entropy-hedge/0.1"})
+                                              headers=agent)
+        self._order_session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=2, keepalive_timeout=75),
+                                                    headers=agent)
         # 鉴权读一次账户费率：token 是用这把 API key 签的，读得通 = key、key 序号、账户序号三样对得上。
         try:
             limits = await self._get("accountLimits", {"account_index": str(self.account)}, auth=True)
@@ -207,7 +227,11 @@ class LighterBroker(Broker):
                 "是不是 Robinhood Chain 这套（主网的 key 不通用），以及 key 是否已在网页上注册")
         tick = limits.get("current_taker_fee_tick") if isinstance(limits, dict) else None
         self.taker_fee_tick = int(tick) if isinstance(tick, (int, float)) and tick >= 0 else None
+        tier = str(limits.get("user_tier") or "").lower() if isinstance(limits, dict) else ""
+        self.tier = tier or ("standard" if self.taker_fee_tick in (0, None) else "paid")
+        self.rest_limit, self.tx_limit = LIMITS.get(self.tier, LIMITS_PAID)
         await self._refresh_nonce()
+        await self._warm()
         self._feed_task = asyncio.create_task(self._feed_loop())
         if self.keepalive_sec > 0:
             self._keepalive = asyncio.create_task(self._keep_warm())
@@ -216,22 +240,54 @@ class LighterBroker(Broker):
         for task in (self._feed_task, self._keepalive):
             if task:
                 task.cancel()
-        if self._session:
-            await self._session.close()
-            self._session = None
+        for session in (self._session, self._order_session):
+            if session:
+                await session.close()
+        self._session = self._order_session = None
+
+    async def _ping(self) -> None:
+        assert self._order_session is not None
+        async with self._order_session.get(self.base_url + "/", timeout=self.timeout) as resp:
+            await resp.read()
+
+    async def _warm(self) -> None:
+        """让下单专用的两条连接都热着（两个请求同时发，各占一条）。根路径不在 /api/v1 下，不占限频额度。"""
+        await asyncio.gather(self._ping(), self._ping(), return_exceptions=True)
 
     async def _keep_warm(self) -> None:
-        """保持一条热连接。根路径只回一个状态 JSON，不占交易接口的额度。"""
         while True:
             await asyncio.sleep(self.keepalive_sec)
             try:
-                assert self._session is not None
-                async with self._session.get(self.base_url + "/", timeout=self.timeout) as resp:
-                    await resp.read()
+                if not self._tx_lock.locked():
+                    await self._warm()
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001
                 log.debug("Lighter 保活失败：%s", error)
+
+    # ---------------------------------------------------------------- 限频额度（本地记账）
+    def _spend(self, tx: bool = False) -> None:
+        now = time.monotonic()
+        self._requests.append(now)
+        if tx:
+            self._txs.append(now)
+
+    def _used(self) -> Tuple[int, int]:
+        cutoff = time.monotonic() - 60.0
+        for log_ in (self._requests, self._txs):
+            while log_ and log_[0] < cutoff:
+                log_.popleft()
+        return len(self._requests), len(self._txs)
+
+    def headroom(self) -> int:
+        """这一分钟里还能再发几个 REST 请求。"""
+        if time.monotonic() < self._limited_until:
+            return 0
+        return self.rest_limit - self._used()[0]
+
+    def _limited(self) -> None:
+        self.stats["rate_limited"] += 1
+        self._limited_until = time.monotonic() + 20.0
 
     def _auth_token(self) -> str:
         now = time.time()
@@ -253,6 +309,7 @@ class LighterBroker(Broker):
                     headers["Authorization"] = self._auth_token()
                 except SignerError as error:
                     raise BrokerError(str(error))
+            self._spend()
             try:
                 async with self._session.get(f"{self.base_url}/api/v1/{endpoint}", params=params, headers=headers,
                                              timeout=self.timeout) as resp:
@@ -267,7 +324,8 @@ class LighterBroker(Broker):
                 continue
             code = data.get("code") if isinstance(data, dict) else None
             if status == 429 or code == 23000 or status in (500, 502, 503, 504):
-                self.stats["rate_limited"] += 1 if status == 429 or code == 23000 else 0
+                if status == 429 or code == 23000:
+                    self._limited()
                 last = f"{endpoint}: HTTP {status}（限频 / 服务端忙）"
                 await asyncio.sleep(1.0 * (attempt + 1))
                 continue
@@ -295,10 +353,11 @@ class LighterBroker(Broker):
         return self._client_index
 
     async def _send(self, signed: SignedTx) -> Tuple[str, str]:
-        assert self._session is not None
+        assert self._order_session is not None
+        self._spend(tx=True)
         self._last_send_at = time.perf_counter()
         try:
-            async with self._session.post(f"{self.base_url}/api/v1/sendTx",
+            async with self._order_session.post(f"{self.base_url}/api/v1/sendTx",
                                           data={"tx_type": str(signed.tx_type), "tx_info": signed.tx_info},
                                           timeout=self.timeout) as resp:
                 try:
@@ -327,12 +386,38 @@ class LighterBroker(Broker):
                     self._nonce_dirty = True
                     return kind, note
                 if "429" in note:
-                    self.stats["rate_limited"] += 1
+                    self._limited()
                 if attempt == 0 and "nonce" in note.lower():
                     self._nonce_dirty = True
                     continue
                 return kind, note
             return "refused", "nonce 连续两次对不上（这把 API key 是不是还有别的程序在用？）"
+
+    def why_not_ready(self) -> str:
+        """现在发一张单会不会被耽搁或被拒。能发返回空串；否则返回原因（上层就不发这一对单）。"""
+        if self._nonce is None or self._nonce_dirty:
+            return "Lighter 的 nonce 还在重读"
+        if self._tx_lock.locked():
+            return "Lighter 上一笔还没发完"
+        if time.monotonic() < self._limited_until:
+            return "Lighter 刚被限频，歇 20 秒"
+        requests, txs = self._used()
+        if requests + ORDER_RESERVE > self.rest_limit:
+            return f"Lighter 限频额度快用完了（这一分钟已发 {requests}/{self.rest_limit} 个请求），等额度回来"
+        if txs + 2 > self.tx_limit:
+            return f"Lighter 这一分钟已经下了 {txs} 笔（上限 {self.tx_limit}），等额度回来"
+        return ""
+
+    async def freshen(self) -> None:
+        """nonce 脏了就现在读好：别拖到下一单发出前才读（那会多一次网络往返）。"""
+        if not self._nonce_dirty or self._tx_lock.locked() or self._session is None:
+            return
+        async with self._tx_lock:
+            if self._nonce_dirty:
+                try:
+                    await self._refresh_nonce()
+                except BrokerError as error:
+                    log.debug("重读 nonce 没成功：%s", error)
 
     # ---------------------------------------------------------------- 下单
     async def place_ioc(self, pair: Pair, is_buy: bool, qty: Decimal, limit_px: Decimal,
@@ -469,6 +554,7 @@ class LighterBroker(Broker):
         failures = 0
         while True:
             try:
+                self._spend()                       # 建 WebSocket 连接也占一个 REST 额度
                 async with websockets.connect(self.ws_url, ping_interval=None, max_size=None, open_timeout=15) as ws:
                     await ws.send(json.dumps({"type": "subscribe", "channel": f"account_all_trades/{self.account}"}))
                     last_ping = time.monotonic()
@@ -538,7 +624,7 @@ class LighterBroker(Broker):
         return out
 
     async def balance(self) -> Dict[str, Any]:
-        account = await self._account()
+        account = await self._account(max_age=3.0)     # 刚读过持仓的话用同一份，省一个请求
         return {"account_index": self.account, "api_key_index": self.key_index,
                 "l1_address": account.get("l1_address"),
                 "collateral": float(account.get("collateral") or 0),
@@ -553,7 +639,7 @@ class LighterBroker(Broker):
             imf = margin_fraction(want_lev, pair.lt.min_imf)
         except ValueError as error:
             raise BrokerError(f"Lighter {pair.symbol}：{error}")
-        mode = MARGIN_CROSS if self.cfg.margin_mode == "cross" else MARGIN_ISOLATED
+        mode = MARGIN_CROSS if self.cfg.margin_mode == "cross" and not pair.lt.only_isolated else MARGIN_ISOLATED
         if self._prepared.get(pair.symbol) == (imf, mode):
             return
         market = pair.lt.market_id
@@ -588,6 +674,8 @@ class LighterBroker(Broker):
         raise BrokerError(f"Lighter {pair.symbol} 的杠杆 / 保证金模式读回没确认，这次不下单")
 
     def health(self) -> Dict[str, Any]:
+        requests, txs = self._used()
         return {"mode": "live", "account_index": self.account, "api_key_index": self.key_index,
-                "fill_feed": self._feed_connected, "taker_fee_tick": self.taker_fee_tick,
+                "fill_feed": self._feed_connected, "taker_fee_tick": self.taker_fee_tick, "tier": self.tier,
+                "requests_1m": requests, "rest_limit": self.rest_limit, "orders_1m": txs, "tx_limit": self.tx_limit,
                 "signer": self.signer.version if self.signer else None, **self.stats}

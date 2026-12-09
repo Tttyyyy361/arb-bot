@@ -1,49 +1,23 @@
-"""配置：config.yaml -> dataclass，带范围校验。实盘凭据只从 config.yaml / 环境变量读，不打印、不落盘。
+"""设置与凭据。都存在 data/ 下，由网页面板读写。
 
-环境变量可以覆盖凭据（方便不把密钥写进文件）：
-  HEDGE_HL_ACCOUNT_ADDRESS / HEDGE_HL_API_PRIVATE_KEY
-  HEDGE_LIGHTER_ACCOUNT_INDEX / HEDGE_LIGHTER_API_KEY_INDEX / HEDGE_LIGHTER_API_PRIVATE_KEY
+  data/settings.json   策略参数（不含任何密钥）
+  data/secrets.json    两家的账户与 API 私钥。权限 0600；任何接口都不会把私钥读回给浏览器，日志里也不会出现。
+
+凭据只收「只能下单、不能提币」的那种：
+  Entropy / Hyperliquid：账户地址 + **API 钱包**的私钥（app.hyperliquid.xyz/API 生成并授权）。主钱包私钥一律不收。
+  Lighter：账户序号 + API key 序号 + 这把 API key 的私钥。
 """
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass, field
-from decimal import Decimal
+import re
+from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
-
-import yaml
-
-SESSIONS = ("rth", "pre", "post", "overnight", "weekend")
 
 
 class ConfigError(ValueError):
     pass
-
-
-def _num(section: Dict[str, Any], key: str, default: float, lo: float, hi: float, where: str) -> float:
-    raw = section.get(key, default)
-    if raw is None:
-        raw = default
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        raise ConfigError(f"{where}.{key} 必须是数字，收到 {raw!r}")
-    if not (lo <= value <= hi):
-        raise ConfigError(f"{where}.{key} 必须在 {lo} ~ {hi} 之间，收到 {value}")
-    return value
-
-
-def _text(value: Any) -> str:
-    if value is None:
-        return ""
-    return str(value).strip()
-
-
-def _quoted(value: Any, where: str) -> str:
-    """地址 / 私钥必须是字符串。YAML 会把没加引号的 0x… 读成整数（前导 0 也丢了），还原不回去：直接报错让人加引号。"""
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        raise ConfigError(f"{where} 被 YAML 读成了数字：请给它加上引号，例如 {where.split('.')[-1]}: \"0x…\"")
-    return _text(value)
 
 
 @dataclass
@@ -51,8 +25,7 @@ class HyperliquidConfig:
     dexes: List[str] = field(default_factory=lambda: ["io"])
     account_address: str = ""
     api_private_key: str = ""
-    entropy_self_rebate: Decimal = Decimal("0")
-    margin_mode: str = "isolated"          # isolated | cross（io 大多数合约只允许逐仓）
+    margin_mode: str = "isolated"          # io 上大多数合约只允许逐仓
 
     @property
     def complete(self) -> bool:
@@ -66,267 +39,241 @@ class LighterConfig:
     api_private_key: str = ""
     signer_lib: str = "./lib/lighter-signer-linux-amd64.so"
     signer_sha256: str = ""
-    margin_mode: str = "cross"             # cross | isolated
+    margin_mode: str = "cross"
 
     @property
     def complete(self) -> bool:
-        # 注意：account_index / api_key_index 可以是 0，不能用「真值」判断。
+        # 序号可以是 0，不能用「真值」判断
         return self.account_index is not None and self.api_key_index is not None and bool(self.api_private_key)
 
 
-@dataclass
-class EntryConfig:
-    mode: str = "auto"                 # auto = 相对滚动基准；fixed = 固定阈值
-    min_net_bp: float = 1.0            # auto：回到正常基差后的预估净利门槛（bp）
-    fixed_entry_bp: float = 8.0        # fixed：开仓可成交价差门槛（bp）
-    require_positive_spread: bool = True
-    require_positive_net_to_zero: bool = False   # 上游的更严口径：收敛到 0 也得为正（默认关，开了信号会少很多）
-    hold_ms: float = 0.0
-    baseline_window_sec: float = 1800.0
-    baseline_min_sec: float = 300.0
-    max_entry_bp: float = 80.0         # 价差大得离谱（多半是一边盘口冻住 / 熔断）不开
+# ---------------------------------------------------------------- 文件读写
+
+def load_json(path: str) -> Dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_json(path: str, data: Dict[str, Any]) -> None:
+    """原子替换，权限 0600。"""
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- 策略参数
+
+# 名字: (类型, 默认, 下限, 上限, 面板上的叫法)
+NUMBERS = {
+    "profit_bp": (float, 1.0, -50.0, 500.0, "每单利润"),
+    "order_usd": (float, 50.0, 11.0, 1_000_000.0, "单笔金额"),
+    "max_units": (int, 10, 1, 2000, "最多几单"),
+    "leverage": (int, 3, 1, 50, "杠杆"),
+    "fee_rebate_pct": (float, 0.0, 0.0, 100.0, "Entropy 手续费返还"),
+    "sync_ms": (float, 5.0, 0.1, 5000.0, "同步窗口"),
+    "slippage_bp": (float, 20.0, 0.5, 500.0, "限价保护"),
+    "baseline_samples": (int, 1000, 50, 20000, "基准样本数"),
+    "baseline_interval_ms": (int, 500, 50, 60000, "采样间隔"),
+    "cooldown_ms": (int, 1000, 0, 600000, "两单间隔"),
+    "depth_factor": (float, 2.0, 1.0, 50.0, "深度倍数"),
+    "dust_usd": (float, 11.0, 0.0, 1000.0, "两腿容差"),
+    "max_daily_loss_usd": (float, 0.0, 0.0, 1_000_000.0, "当日亏损上限"),
+    "max_entry_bp": (float, 80.0, 1.0, 5000.0, "价差上限"),
+    "max_rejects": (int, 3, 1, 100, "连续被拒几次就停"),
+}
+CHOICES = {"mode": ("paper", "live"), "exec_mode": ("hl_first", "both")}
+SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$")
 
 
 @dataclass
-class ExitConfig:
-    take_profit_bp: float = 0.5        # 按实际成交价、扣完往返手续费的整笔净利 >= 它就平
-    stop_loss_bp: float = 0.0          # 0 = 关
-    max_hold_sec: float = 0.0          # 0 = 不限
-    timeout_max_loss_bp: float = 0.0   # 超时之后，亏损不超过它才平（要「到点无条件平」就填 9999）
-
-
-@dataclass
-class StrategyConfig:
-    order_usd: float = 50.0
+class Settings:
+    mode: str = "paper"                # paper = 纸面；live = 实盘
+    symbol: str = ""                   # 做哪个币（一次只做一个）
+    profit_bp: float = 1.0             # 每单要赚多少 bp（可以填负数：认一点成本换成交量）
+    order_usd: float = 50.0            # 每单每条腿的名义（美元）
+    max_units: int = 10                # 最多叠几单；到了就只平不开
     leverage: int = 3
-    max_open: int = 3
-    sync_ms: float = 5.0
-    lag_guard: bool = True             # 防假同步：信号在「按交易所时间戳对齐」的口径上也成立才下单
-    cooldown_sec: float = 5.0
-    max_daily_loss_usd: float = 20.0
-    max_consecutive_failures: int = 3
-    trade_sessions: List[str] = field(default_factory=lambda: list(SESSIONS))
-    entry: EntryConfig = field(default_factory=EntryConfig)
-    exit: ExitConfig = field(default_factory=ExitConfig)
-    overrides: Dict[str, Dict[str, float]] = field(default_factory=dict)   # 逐合约覆盖：{NVDA: {min_net_bp: 2}}
+    fee_rebate_pct: float = 0.0        # Entropy 手续费事后返还的比例（占你付的手续费的百分比）；只用来算利润
+    # hl_first（默认）= 先发 Entropy，按它实际成交了多少再发 Lighter：Entropy 没成交 / 只成交一部分都不会留下单腿。
+    #   Lighter 那条腿晚发一个 Entropy 下单往返（实测 16～34ms）；Lighter 标准账户本来就要等 300ms 才撮合。
+    # both = 两条腿同时发：Lighter 那条腿早这 20 多毫秒，但 Entropy 只成交一部分时两边数量对不上（单腿）。
+    exec_mode: str = "hl_first"
+    sync_ms: float = 5.0               # 两家最新行情的到达时间差 <= 它才算同步样本
+    lag_guard: bool = True             # 防假同步
+    slippage_bp: float = 20.0          # IOC 限价 = 盘口吃到的最差一档 ± 它（最差能接受的价，不是成交价）
+    baseline_samples: int = 1000       # 启动后先采这么多个基差样本；正常基差 = 最近这么多个的中位数
+    baseline_interval_ms: int = 500    # 多久采一个（1000 个 × 0.5 秒 ≈ 最近 8 分钟）
+    cooldown_ms: int = 1000            # 两次下单之间至少隔多久
+    depth_factor: float = 2.0          # 盘口限价以内的量 >= 下单量 × 它才发单（防止只成交一部分）
+    dust_usd: float = 11.0             # 两条腿成交量差折成美元不到它，算对冲好了（交易所最小下单额约 10 美元）
+    max_daily_loss_usd: float = 0.0    # 当天（UTC）已实现亏损到这个数就不再开仓；0 = 不限
+    max_entry_bp: float = 80.0         # 价差大得离谱（一边盘口冻住 / 熔断）不开
+    max_rejects: int = 3               # 连续几次「两边都被拒」就停下来等人看
 
-    def for_symbol(self, symbol: str, key: str, default: float) -> float:
-        value = self.overrides.get(symbol, {}).get(key)
-        return float(value) if value is not None else default
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def validated(self, raw: Dict[str, Any]) -> Dict[str, Any]:
+        """把面板传来的改动校验成 {字段: 值}；不认识的字段忽略，值不合法抛 ConfigError。"""
+        out: Dict[str, Any] = {}
+        for key, value in (raw or {}).items():
+            if key in NUMBERS:
+                kind, _, lo, hi, label = NUMBERS[key]
+                try:
+                    number = float(value)
+                except (TypeError, ValueError):
+                    raise ConfigError(f"「{label}」要填数字")
+                if number != number or not (lo <= number <= hi):
+                    raise ConfigError(f"「{label}」要在 {lo:g} ~ {hi:g} 之间")
+                if kind is int:
+                    if number != int(number):
+                        raise ConfigError(f"「{label}」要填整数")
+                    number = int(number)
+                out[key] = number
+            elif key in CHOICES:
+                if value not in CHOICES[key]:
+                    raise ConfigError(f"{key} 只能是 {' / '.join(CHOICES[key])}")
+                out[key] = value
+            elif key == "lag_guard":
+                out[key] = bool(value)
+            elif key == "symbol":
+                text = str(value or "").strip().upper()
+                if text and not SYMBOL_RE.match(text):
+                    raise ConfigError("币种名字不合法")
+                out[key] = text
+        return out
+
+    def apply(self, changes: Dict[str, Any]) -> None:
+        for key, value in changes.items():
+            setattr(self, key, value)
+
+    @classmethod
+    def load(cls, path: str) -> "Settings":
+        settings = cls()
+        raw = load_json(path)
+        for key, value in raw.items():        # 一项坏了不连累别的
+            try:
+                settings.apply(settings.validated({key: value}))
+            except ConfigError:
+                continue
+        return settings
+
+    def save(self, path: str) -> None:
+        save_json(path, self.to_dict())
+
+
+# ---------------------------------------------------------------- 凭据
+
+HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+
+def _hex_key(value: Any, label: str, lengths: range) -> str:
+    text = str(value or "").strip()
+    if text.startswith(("0x", "0X")):
+        text = text[2:]
+    if not text or not HEX_RE.match(text) or len(text) % 2 or len(text) not in lengths:
+        raise ConfigError(f"{label} 的格式不对（要十六进制）")
+    return text.lower()
 
 
 @dataclass
-class ExecutionConfig:
-    ioc_slippage_bp: float = 20.0
-    retry_missing_leg: int = 2
-    retry_delay_sec: float = 0.3
-    on_single_leg: str = "hold"        # hold = 锁住这个合约、报出真实持仓等人处理（默认）；unwind = 把多出来的那条腿只减仓平掉
-    fill_timeout_sec: float = 6.0
-    dust_usd: float = 11.0             # 两腿数量差折成美元不到这个数，当成对冲好了（交易所最小下单额约 10 美元，补不了）
-    lock_after_single_leg_sec: float = 900.0
-    paper_latency_hl_ms: float = 250.0
-    paper_latency_lt_ms: float = 350.0
-    set_leverage: bool = True
-    keepalive_sec: float = 20.0
-
-
-@dataclass
-class WebConfig:
-    enabled: bool = True
-    host: str = "127.0.0.1"
-    port: int = 8910
-    token: str = ""
-
-
-@dataclass
-class Config:
-    mode: str = "paper"                # paper | live
-    symbols: List[str] = field(default_factory=list)
-    exclude_symbols: List[str] = field(default_factory=list)
-    aliases: Dict[str, str] = field(default_factory=dict)
-    max_identity_diff_pct: float = 1.5
-    data_dir: str = "./data"
-    record_samples: bool = True
-    sample_interval_sec: float = 5.0
-    log_level: str = "INFO"
-    hyperliquid: HyperliquidConfig = field(default_factory=HyperliquidConfig)
-    lighter: LighterConfig = field(default_factory=LighterConfig)
-    strategy: StrategyConfig = field(default_factory=StrategyConfig)
-    execution: ExecutionConfig = field(default_factory=ExecutionConfig)
-    web: WebConfig = field(default_factory=WebConfig)
-    path: str = ""
+class Secrets:
+    hl_account: str = ""
+    hl_api_key: str = ""
+    lt_account_index: Optional[int] = None
+    lt_api_key_index: Optional[int] = None
+    lt_api_key: str = ""
 
     @property
-    def live(self) -> bool:
-        return self.mode == "live"
+    def complete(self) -> bool:
+        return bool(self.hl_account and self.hl_api_key and self.lt_api_key
+                    and self.lt_account_index is not None and self.lt_api_key_index is not None)
 
-
-def _strategy(raw: Dict[str, Any]) -> StrategyConfig:
-    entry_raw = raw.get("entry") or {}
-    exit_raw = raw.get("exit") or {}
-    mode = str(entry_raw.get("mode", "auto")).lower()
-    if mode not in ("auto", "fixed"):
-        raise ConfigError("strategy.entry.mode 只能是 auto 或 fixed")
-    entry = EntryConfig(
-        mode=mode,
-        min_net_bp=_num(entry_raw, "min_net_bp", 1.0, -50, 500, "strategy.entry"),
-        fixed_entry_bp=_num(entry_raw, "fixed_entry_bp", 8.0, -100, 1000, "strategy.entry"),
-        require_positive_spread=bool(entry_raw.get("require_positive_spread", True)),
-        require_positive_net_to_zero=bool(entry_raw.get("require_positive_net_to_zero", False)),
-        hold_ms=_num(entry_raw, "hold_ms", 0.0, 0, 600_000, "strategy.entry"),
-        baseline_window_sec=_num(entry_raw, "baseline_window_sec", 1800, 30, 7 * 86400, "strategy.entry"),
-        baseline_min_sec=_num(entry_raw, "baseline_min_sec", 300, 5, 86400, "strategy.entry"),
-        max_entry_bp=_num(entry_raw, "max_entry_bp", 80, 1, 5000, "strategy.entry"),
-    )
-    if entry.baseline_min_sec > entry.baseline_window_sec:
-        raise ConfigError("strategy.entry.baseline_min_sec 不能大于 baseline_window_sec")
-    exit_ = ExitConfig(
-        take_profit_bp=_num(exit_raw, "take_profit_bp", 0.5, -100, 1000, "strategy.exit"),
-        stop_loss_bp=_num(exit_raw, "stop_loss_bp", 0.0, 0, 5000, "strategy.exit"),
-        max_hold_sec=_num(exit_raw, "max_hold_sec", 0.0, 0, 30 * 86400, "strategy.exit"),
-        timeout_max_loss_bp=_num(exit_raw, "timeout_max_loss_bp", 0.0, 0, 10000, "strategy.exit"),
-    )
-    sessions = [str(s).lower() for s in (raw.get("trade_sessions") or SESSIONS)]
-    for s in sessions:
-        if s not in SESSIONS:
-            raise ConfigError(f"strategy.trade_sessions 里的 {s!r} 不认识（可选：{', '.join(SESSIONS)}）")
-    overrides: Dict[str, Dict[str, float]] = {}
-    for symbol, values in (raw.get("overrides") or {}).items():
-        if not isinstance(values, dict):
-            raise ConfigError(f"strategy.overrides.{symbol} 要写成 {{键: 数字}}")
-        allowed = {"min_net_bp", "fixed_entry_bp", "take_profit_bp", "order_usd"}
-        for key, value in values.items():
-            if key not in allowed:
-                raise ConfigError(f"strategy.overrides.{symbol}.{key} 不支持（可选：{sorted(allowed)}）")
+    def merged(self, raw: Dict[str, Any]) -> "Secrets":
+        """面板提交的表单 -> 新的一份。私钥栏留空 = 沿用已保存的。"""
+        raw = raw or {}
+        new = Secrets(**asdict(self))
+        if "hl_account" in raw:
+            address = str(raw.get("hl_account") or "").strip()
+            if address and not (address.startswith("0x") and len(address) == 42 and HEX_RE.match(address[2:])):
+                raise ConfigError("Entropy 账户地址要是 0x 开头的 42 位地址")
+            new.hl_account = address.lower()
+        if str(raw.get("hl_api_key") or "").strip():
+            new.hl_api_key = _hex_key(raw["hl_api_key"], "Entropy API 钱包私钥", range(64, 65))
+        for key, label, hi in (("lt_account_index", "Lighter 账户序号", 1 << 48),
+                               ("lt_api_key_index", "Lighter API key 序号", 254)):
+            if key in raw:
+                value = raw.get(key)
+                if value is None or str(value).strip() == "":
+                    setattr(new, key, None)
+                    continue
+                try:
+                    number = int(str(value).strip())
+                except ValueError:
+                    raise ConfigError(f"{label} 要填整数")
+                if not (0 <= number <= hi):
+                    raise ConfigError(f"{label} 要在 0 ~ {hi} 之间")
+                setattr(new, key, number)
+        if str(raw.get("lt_api_key") or "").strip():
+            new.lt_api_key = _hex_key(raw["lt_api_key"], "Lighter API 私钥", range(32, 201))
+        if new.hl_account and new.hl_api_key:
+            from . import hl_sign
             try:
-                float(value)
-            except (TypeError, ValueError):
-                raise ConfigError(f"strategy.overrides.{symbol}.{key} 必须是数字")
-        overrides[str(symbol).upper()] = {k: float(v) for k, v in values.items()}
-    leverage = _num(raw, "leverage", 3, 1, 50, "strategy")
-    if leverage != int(leverage):
-        raise ConfigError("strategy.leverage 必须是整数")
-    return StrategyConfig(
-        order_usd=_num(raw, "order_usd", 50, 11, 1_000_000, "strategy"),
-        leverage=int(leverage),
-        max_open=int(_num(raw, "max_open", 3, 1, 100, "strategy")),
-        sync_ms=_num(raw, "sync_ms", 5, 0.1, 600_000, "strategy"),
-        lag_guard=bool(raw.get("lag_guard", True)),
-        cooldown_sec=_num(raw, "cooldown_sec", 5, 0, 86400, "strategy"),
-        max_daily_loss_usd=_num(raw, "max_daily_loss_usd", 20, 0, 1_000_000, "strategy"),
-        max_consecutive_failures=int(_num(raw, "max_consecutive_failures", 3, 1, 100, "strategy")),
-        trade_sessions=sessions, entry=entry, exit=exit_, overrides=overrides,
-    )
+                agent = hl_sign.address_of(new.hl_api_key)
+            except ValueError:
+                raise ConfigError("Entropy API 钱包私钥不是合法私钥")
+            if agent == new.hl_account:
+                raise ConfigError("你填的是主钱包自己的私钥，这里不收（它能提币）。请到 app.hyperliquid.xyz/API "
+                                  "生成并授权一个 API 钱包，填 API 钱包的私钥。")
+        return new
+
+    def public(self) -> Dict[str, Any]:
+        """给面板看的：只有「填没填」，没有任何私钥。"""
+        agent = ""
+        if self.hl_api_key:
+            try:
+                from . import hl_sign
+                agent = hl_sign.address_of(self.hl_api_key)
+            except ValueError:
+                agent = ""
+        return {"hl_account": self.hl_account, "hl_key_set": bool(self.hl_api_key), "hl_api_wallet": agent,
+                "lt_account_index": self.lt_account_index, "lt_api_key_index": self.lt_api_key_index,
+                "lt_key_set": bool(self.lt_api_key), "complete": self.complete}
+
+    def values(self) -> List[str]:
+        """要从任何对外文字里抹掉的东西。"""
+        return [v for v in (self.hl_api_key, self.lt_api_key) if v]
+
+    def hl_config(self) -> HyperliquidConfig:
+        return HyperliquidConfig(account_address=self.hl_account, api_private_key=self.hl_api_key)
+
+    def lt_config(self, signer_lib: str) -> LighterConfig:
+        return LighterConfig(account_index=self.lt_account_index, api_key_index=self.lt_api_key_index,
+                             api_private_key=self.lt_api_key, signer_lib=signer_lib)
+
+    @classmethod
+    def load(cls, path: str) -> "Secrets":
+        raw = load_json(path)
+        try:
+            return cls().merged(raw)
+        except ConfigError:
+            return cls()
+
+    def save(self, path: str) -> None:
+        save_json(path, asdict(self))
 
 
-def _execution(raw: Dict[str, Any]) -> ExecutionConfig:
-    policy = str(raw.get("on_single_leg", "hold")).lower()
-    if policy not in ("unwind", "hold"):
-        raise ConfigError("execution.on_single_leg 只能是 hold 或 unwind")
-    return ExecutionConfig(
-        ioc_slippage_bp=_num(raw, "ioc_slippage_bp", 20, 0.5, 500, "execution"),
-        retry_missing_leg=int(_num(raw, "retry_missing_leg", 2, 0, 10, "execution")),
-        retry_delay_sec=_num(raw, "retry_delay_sec", 0.3, 0, 10, "execution"),
-        on_single_leg=policy,
-        fill_timeout_sec=_num(raw, "fill_timeout_sec", 6, 1, 60, "execution"),
-        dust_usd=_num(raw, "dust_usd", 11, 0, 1000, "execution"),
-        lock_after_single_leg_sec=_num(raw, "lock_after_single_leg_sec", 900, 0, 7 * 86400, "execution"),
-        paper_latency_hl_ms=_num(raw, "paper_latency_hl_ms", 250, 0, 10000, "execution"),
-        paper_latency_lt_ms=_num(raw, "paper_latency_lt_ms", 350, 0, 10000, "execution"),
-        set_leverage=bool(raw.get("set_leverage", True)),
-        keepalive_sec=_num(raw, "keepalive_sec", 20, 0, 600, "execution"),
-    )
-
-
-def _int_or_none(value: Any, where: str) -> Optional[int]:
-    if value is None or value == "":
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        raise ConfigError(f"{where} 必须是整数，收到 {value!r}")
-
-
-def from_dict(raw: Dict[str, Any], path: str = "") -> Config:
-    raw = raw or {}
-    mode = str(raw.get("mode", "paper")).lower()
-    if mode not in ("paper", "live"):
-        raise ConfigError("mode 只能是 paper 或 live")
-
-    hl_raw = raw.get("hyperliquid") or {}
-    dexes = hl_raw.get("dexes") or ["io"]
-    if isinstance(dexes, str):
-        dexes = [d.strip() for d in dexes.split(",") if d.strip()]
-    dexes = ["" if str(d).lower() in ("", "main") else str(d).lower() for d in dexes]
-    margin_hl = str(hl_raw.get("margin_mode", "isolated")).lower()
-    if margin_hl not in ("isolated", "cross"):
-        raise ConfigError("hyperliquid.margin_mode 只能是 isolated 或 cross")
-    rebate = Decimal(str(hl_raw.get("entropy_self_rebate", 0) or 0))
-    if not (Decimal(0) <= rebate <= Decimal(2)):
-        raise ConfigError("hyperliquid.entropy_self_rebate 必须在 0 ~ 2 之间（0.6 = 60%，2 = 200%）")
-    address = os.environ.get("HEDGE_HL_ACCOUNT_ADDRESS") or _quoted(hl_raw.get("account_address"),
-                                                                    "hyperliquid.account_address")
-    if address and not (address.startswith("0x") and len(address) == 42):
-        raise ConfigError("hyperliquid.account_address 要是 0x 开头的 42 位地址（YAML 里记得加引号）")
-    hl = HyperliquidConfig(
-        dexes=dexes, account_address=address.lower(),
-        api_private_key=os.environ.get("HEDGE_HL_API_PRIVATE_KEY") or _quoted(hl_raw.get("api_private_key"),
-                                                                              "hyperliquid.api_private_key"),
-        entropy_self_rebate=rebate, margin_mode=margin_hl,
-    )
-
-    lt_raw = raw.get("lighter") or {}
-    margin_lt = str(lt_raw.get("margin_mode", "cross")).lower()
-    if margin_lt not in ("isolated", "cross"):
-        raise ConfigError("lighter.margin_mode 只能是 isolated 或 cross")
-    lt = LighterConfig(
-        account_index=_int_or_none(os.environ.get("HEDGE_LIGHTER_ACCOUNT_INDEX") or lt_raw.get("account_index"),
-                                   "lighter.account_index"),
-        api_key_index=_int_or_none(os.environ.get("HEDGE_LIGHTER_API_KEY_INDEX") or lt_raw.get("api_key_index"),
-                                   "lighter.api_key_index"),
-        api_private_key=os.environ.get("HEDGE_LIGHTER_API_PRIVATE_KEY") or _quoted(lt_raw.get("api_private_key"),
-                                                                                   "lighter.api_private_key"),
-        signer_lib=str(lt_raw.get("signer_lib") or "./lib/lighter-signer-linux-amd64.so"),
-        signer_sha256=_text(lt_raw.get("signer_sha256")).lower(),
-        margin_mode=margin_lt,
-    )
-    if lt.api_key_index is not None and not (0 <= lt.api_key_index <= 254):
-        raise ConfigError("lighter.api_key_index 必须是 0 ~ 254")
-
-    web_raw = raw.get("web") or {}
-    web = WebConfig(enabled=bool(web_raw.get("enabled", True)), host=str(web_raw.get("host", "127.0.0.1")),
-                    port=int(_num(web_raw, "port", 8910, 1, 65535, "web")), token=_text(web_raw.get("token")))
-
-    aliases = {str(k).upper(): str(v).upper() for k, v in (raw.get("aliases") or {}).items()}
-    cfg = Config(
-        mode=mode,
-        symbols=[str(s).upper() for s in (raw.get("symbols") or [])],
-        exclude_symbols=[str(s).upper() for s in (raw.get("exclude_symbols") or [])],
-        aliases=aliases,
-        max_identity_diff_pct=_num(raw, "max_identity_diff_pct", 1.5, 0.05, 50, "config"),
-        data_dir=str(raw.get("data_dir") or "./data"),
-        record_samples=bool(raw.get("record_samples", True)),
-        sample_interval_sec=_num(raw, "sample_interval_sec", 5, 0.2, 3600, "config"),
-        log_level=str(raw.get("log_level", "INFO")).upper(),
-        hyperliquid=hl, lighter=lt,
-        strategy=_strategy(raw.get("strategy") or {}),
-        execution=_execution(raw.get("execution") or {}),
-        web=web, path=path,
-    )
-    if cfg.live:
-        missing = []
-        if not hl.complete:
-            missing.append("hyperliquid.account_address / api_private_key")
-        if not lt.complete:
-            missing.append("lighter.account_index / api_key_index / api_private_key")
-        if missing:
-            raise ConfigError("mode=live 但凭据没填全：" + "；".join(missing))
-    return cfg
-
-
-def load(path: str) -> Config:
-    with open(path, "r", encoding="utf-8") as f:
-        raw = yaml.safe_load(f) or {}
-    if not isinstance(raw, dict):
-        raise ConfigError("config.yaml 顶层必须是键值结构")
-    return from_dict(raw, path=os.path.abspath(path))
+def redact(text: Any, secrets: Optional[Secrets]) -> str:
+    out = str(text)
+    for value in (secrets.values() if secrets else []):
+        out = out.replace(value, "***").replace(value.upper(), "***")
+    return out

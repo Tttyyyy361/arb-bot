@@ -1,48 +1,54 @@
-"""对冲引擎：行情 → 同步样本 → 信号 → 双腿并发下单 → 持仓 → 平仓。
+"""单币种叠单对冲引擎。
 
-同步与「防假同步」
-------------------
-1. 只有两家**最新一条行情的到达时间差 <= sync_ms**（默认 5ms）的那一刻才算同步样本，只在同步样本上判断开 / 平。
-2. Entropy（Hyperliquid）的 bbo 推送**到我们手里时已经是约 0.2 秒前的盘口**（消息自带交易所时间戳，实测到达时刻
-   比它晚 P50 约 230ms；Lighter 约 10ms）。也就是说到达时间对得再齐，比的也是「Entropy 0.2 秒前」和「Lighter 现在」。
-   行情一动，Lighter 先到、Entropy 后到，中间这 0.2 秒会凭空多出一个价差 —— 追进去，Entropy 那条腿一定成交在更差的价格。
-   所以信号必须同时在两个口径上成立：
-     a) 现在的口径：Entropy 最新盘口 vs Lighter 现在的盘口；
-     b) 对齐口径：Entropy 最新盘口 vs Lighter 在「Entropy 这份盘口对应的那个时刻」的盘口（按交易所时间戳回看）。
-   只在 a 成立、b 不成立的，记为「滞后假信号」，不下单（面板与日志里有计数）。平仓同理。
-   `strategy.lag_guard: false` 可以关掉这一条（只按 a 下单；开仓的假信号照样计数，方便对比）。
+怎么跑
+------
+一次只做面板上选中的那一个币。仓位按「单」叠：每单 = 两家各一条腿，数量相等、方向相反。
+  开一单：贵的那边卖、便宜的那边买，两张带限价保护的 IOC。
+  平一单：把「现在平掉最赚」的那一单两条腿只减仓平掉。
+  单数到了上限（max_units）只平不开；手里没单时两个方向都能开，有单时只往同一个方向加。
 
-执行
-----
-- 两条腿同时发（asyncio.gather），都是带限价保护的 IOC；限价 = 信号那一刻盘口吃到的最差一档 ± 滑点上限。
-  信号 → 发单之间不做任何额外的查询 / 确认。
-- 一条腿成交、另一条没成交（交易所明确回了「没成交 / 只成交一部分」）：按**现在的盘口**对缺的那条腿补发，最多
-  retry_missing_leg 次。结果不明（超时 / 5xx）绝不补发。
-- 补不上：`on_single_leg: hold`（默认）= 锁住这个合约、报出两边的真实持仓，等人处理，其它合约照常；
-  `unwind` = 把多出来的那条腿只减仓平掉。
-- 正常路径不做下单后的验仓；只有异常（单腿 / 结果不明）和启动时才读一次两家的真实持仓。
+什么时候开 / 平（单位 bp = 0.01%）
+  正常基差 = 最近 baseline_samples 个中间价基差样本的中位数（启动后先采够这么多个才开仓）。
+  开：按现在的盘口开、等基差回到正常水平再平，扣掉两次穿价和往返手续费，预计净利 >= profit_bp。
+  平：这一单按现在的盘口平掉，用它真实的开仓成交价算、扣完手续费，净利 >= profit_bp。
+
+同步与防假同步
+  只有两家最新一条行情的到达时间差 <= sync_ms（默认 5ms）的那一刻才算同步样本，只在同步样本上判断。
+  Entropy 的行情到手时已经是约 0.2 秒前的盘口，所以信号还要在「Entropy 最新盘口 vs Lighter 在那个时刻的盘口」
+  上也成立（lag_guard，可关）。只在前一个口径成立的记为「滞后假信号」，不下单。
+
+快
+  信号成立的那个回调里直接把下单任务建好，行情循环马上让出事件循环，请求随即写出（信号到发出实测约 0.3 毫秒，
+  加上签名约 0.1～0.5 毫秒）。下单走专用的、一直热着的连接。
+  信号到发单之间不查任何东西：要查的（深度、保证金、nonce、限频额度、行情是否新鲜）用的都是本地已有的数。
+  exec_mode = hl_first（默认）：先发 Entropy，按它**实际成交了多少**再发 Lighter —— Entropy 没成交 / 只成交一部分
+    都不会留下单腿。Lighter 那条腿晚发一个 Entropy 往返（16～34ms）；它本来就要等交易所 300ms 才撮合。
+  exec_mode = both：两条腿同时发。Entropy 只成交一部分时两边数量对不上，就是单腿。
+
+单腿 = 异常 = 自己停
+  发单前先在本地把会导致单腿的情况挡掉（_preflight）。发了之后只要两条腿的成交量对不上、或者有一条腿结果不明，
+  立刻进入「异常停机」：不再开仓也不再平仓，不补单、不反向，读出两家真实持仓报给面板。
+  人到交易所把两边处理成数量相等、方向相反（或都空仓），在面板点「重新核对」，脚本按真实持仓重新记账后才能再启动。
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-from .baseline import Baseline
-from .book import LONG_HL, LONG_LT, LocalBook, Quote, make_quote, mid_basis_bp
-from .brokers import (FILLED, HL, LT, PARTIAL, UNFILLED, VENUE_NAMES, Broker, BrokerError, LegResult,
-                      VenuePosition, venue_min_ok, venue_qty)
-from .config import Config
+from .book import DIRECTIONS, LONG_HL, LONG_LT, LocalBook, make_quote, mid_basis_bp
+from .brokers import HL, LT, REJECTED, UNFILLED, VENUE_NAMES, Broker, LegResult, VenuePosition, venue_qty
+from .config import Settings
 from .feeds import HyperliquidFeed, LighterFeed
 from .markets import D, Pair
 from .store import Store
-from .strategy import (EntryRules, EntryView, ExitRules, Mark, Position, entry_view, entry_views, exit_reason,
-                       fill_entry_bp, mark_position, pick_entry)
+from .strategy import EntryRules, EntryView, Mark, Position, entry_view, fill_entry_bp, mark_position
 
 log = logging.getLogger("hedgebot.engine")
 
@@ -50,31 +56,13 @@ BEIJING = timezone(timedelta(hours=8))
 DIRECTION_TEXT = {LONG_LT: "多 Lighter / 空 Entropy", LONG_HL: "多 Entropy / 空 Lighter"}
 TAPE_LEVELS = 6
 
+STOPPED, RUNNING, DRAINING, FLATTENING, HALTED = "stopped", "running", "draining", "flattening", "halted"
+STATE_TEXT = {STOPPED: "已停止", RUNNING: "运行中", DRAINING: "有序退出中（只平不开）", FLATTENING: "正在全部平仓",
+              HALTED: "异常停机"}
+
 
 def beijing(ts: float) -> str:
     return datetime.fromtimestamp(ts, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
-
-
-def us_session(ts: float) -> str:
-    """美股时段（纽约时间，不含节假日）：rth 盘中 / pre 盘前 / post 盘后 / overnight 夜盘 / weekend 周末。"""
-    try:
-        from zoneinfo import ZoneInfo
-        now = datetime.fromtimestamp(ts, ZoneInfo("America/New_York"))
-    except Exception:  # noqa: BLE001 —— 系统没有时区库：不拦
-        return "rth"
-    minutes = now.hour * 60 + now.minute
-    day = now.weekday()  # 0 = 周一
-    if day == 5 or (day == 6 and minutes < 20 * 60) or (day == 4 and minutes >= 20 * 60):
-        return "weekend"
-    if day == 6:
-        return "overnight"
-    if 9 * 60 + 30 <= minutes < 16 * 60:
-        return "rth"
-    if 4 * 60 <= minutes < 9 * 60 + 30:
-        return "pre"
-    if 16 * 60 <= minutes < 20 * 60:
-        return "post"
-    return "overnight"
 
 
 class LagEstimator:
@@ -102,176 +90,266 @@ class LagEstimator:
         return len(self._values)
 
 
+class RollingBasis:
+    """最近 N 个中间价基差样本。median() 给热路径用（有缓存），summary() 给面板用。"""
+
+    def __init__(self, size: int):
+        self.values: Deque[float] = deque(maxlen=size)
+        self._median: Optional[float] = None
+
+    def resize(self, size: int) -> None:
+        if size != self.values.maxlen:
+            self.values = deque(self.values, maxlen=size)
+            self._median = None
+
+    def add(self, value: float) -> None:
+        self.values.append(value)
+        self._median = None
+
+    @property
+    def count(self) -> int:
+        return len(self.values)
+
+    def median(self) -> Optional[float]:
+        if not self.values:
+            return None
+        if self._median is None:
+            ordered = sorted(self.values)
+            n = len(ordered)
+            self._median = ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2.0
+        return self._median
+
+    def summary(self) -> Dict[str, Any]:
+        n = len(self.values)
+        if not n:
+            return {"count": 0}
+        ordered = sorted(self.values)
+        mean = sum(ordered) / n
+        std = math.sqrt(sum((v - mean) ** 2 for v in ordered) / n)
+
+        def pick(q: float) -> float:
+            return ordered[min(n - 1, max(0, int(round(q * (n - 1)))))]
+
+        return {"count": n, "median": round(self.median() or 0.0, 3), "p05": round(pick(0.05), 3),
+                "p95": round(pick(0.95), 3), "std": round(std, 3)}
+
+
 @dataclass
 class Sym:
     pair: Pair
-    position: Optional[Position] = None
-    busy: bool = False
-    lock: str = ""
-    lock_until: float = 0.0            # 0 = 一直锁到人工解锁
-    cooldown_until: float = 0.0
-    prepared: bool = False
-    hold: Dict[str, float] = field(default_factory=dict)
-    tape: Deque[Tuple[float, list, list]] = field(default_factory=deque)   # (交易所毫秒, bids, asks)
+    basis: RollingBasis
+    tape: Deque[Tuple[float, list, list]] = field(default_factory=deque)   # Lighter 盘口回看：(交易所毫秒, bids, asks)
     n_hl: int = 0
     n_lt: int = 0
     n_sync: int = 0
-    n_raw: int = 0          # 同步样本里按现在的口径过了门槛
-    n_phantom: int = 0      # 其中按对齐口径不成立（滞后假信号）
-    n_noalign: int = 0      # 其中对齐口径没法核对（回看记录不够）
-    n_fire: int = 0
-    last_sample_at: float = 0.0
     last_sync_at: float = 0.0
+    last_sample_at: float = 0.0
     last: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
-class OpenPlan:
+class Plan:
+    kind: str                 # open | close
     direction: str
-    qty: Decimal
+    qty_hl: Decimal
+    qty_lt: Decimal
     hl_buy: bool
     lt_buy: bool
     hl_limit: Decimal
     lt_limit: Decimal
-    view: EntryView
-    aligned: Optional[EntryView]
-    normal_bp: Optional[float]
-    skew_ms: float
+    ref: float
     signal_ns: int
-    quote: Quote
-
-
-@dataclass
-class ClosePlan:
-    reason: str
-    hl_buy: bool
-    lt_buy: bool
-    hl_limit: Decimal
-    lt_limit: Decimal
-    mark: Optional[Mark]
-    skew_ms: float
-    signal_ns: int
+    skew_ms: float = 0.0
+    reason: str = ""
+    view: Optional[EntryView] = None
+    normal_bp: Optional[float] = None
+    lot: Optional[Position] = None
+    mark: Optional[Mark] = None
 
 
 class Engine:
-    def __init__(self, cfg: Config, pairs: Dict[str, Pair], hl_broker: Broker, lt_broker: Broker, store: Store):
-        self.cfg = cfg
+    def __init__(self, pairs: Dict[str, Pair], store: Store, settings: Settings):
         self.pairs = pairs
-        self.hl = hl_broker
-        self.lt = lt_broker
-        self.brokers = {HL: hl_broker, LT: lt_broker}
         self.store = store
-        self.syms: Dict[str, Sym] = {s: Sym(pair=p) for s, p in pairs.items()}
+        self.s = settings
+        self.syms: Dict[str, Sym] = {s: Sym(pair=p, basis=RollingBasis(settings.baseline_samples))
+                                     for s, p in pairs.items()}
         self.by_coin = {p.hl.coin: s for s, p in pairs.items()}
         self.by_market = {str(p.lt.market_id): s for s, p in pairs.items()}
         self.hl_feed = HyperliquidFeed([p.hl.coin for p in pairs.values()], self.on_update)
         self.lt_feed = LighterFeed([p.lt.market_id for p in pairs.values()], self.on_update)
-        entry = cfg.strategy.entry
-        self.baseline = Baseline(entry.baseline_window_sec, entry.baseline_min_sec)
+        self.hl: Broker = Broker()
+        self.lt: Broker = Broker()
+        self.live = False
+        self.connected = True              # 实盘：两家凭证验证通过、已经连上
         self.lag = LagEstimator()
-        self.sync_ns = int(cfg.strategy.sync_ms * 1e6)
         self.started_at = time.time()
-        self.paused = ""                   # 非空 = 不开新仓（已有仓位照常管）
-        self.consecutive_failures = 0
+        self.state = STOPPED
+        self.desired = STOPPED             # 重启后要回到的状态
+        self.halt_reason = ""
+        self.lots: List[Position] = []
+        self.busy = False
+        self.cooldown_until = 0.0
+        self.rejects = 0
         self.daily = {"date": "", "net_usd": 0.0, "cycles": 0}
-        self.totals = {"cycles": 0, "net_usd": 0.0, "gross_usd": 0.0, "fee_usd": 0.0, "wins": 0,
-                       "volume_entropy_usd": 0.0, "volume_lighter_usd": 0.0, "abnormal": 0, "misses": 0}
-        self.recent: Deque[Dict[str, Any]] = deque(maxlen=60)       # 最近的周期
-        self.alerts: Deque[Dict[str, Any]] = deque(maxlen=60)       # 最近的异常
+        self.totals = self._zero_totals()
+        self.recent: Deque[Dict[str, Any]] = deque(maxlen=80)
+        self.alerts: Deque[Dict[str, Any]] = deque(maxlen=80)
         self.balances: Dict[str, Any] = {}
+        self.real: Dict[str, Any] = {}     # 最近一次读到的两家真实持仓
+        self.oi_capped: set = set()        # Entropy 上持仓量到上限的合约（不收新开仓）
+        self.lt_no_trade: Dict[str, str] = {}   # Lighter 上现在停了的合约：开平都不发
+        self.lt_no_open: Dict[str, str] = {}    # Lighter 上现在不收新开仓的合约
+        self.calib: Deque[float] = deque(maxlen=3000)      # 最近的同步样本上「预计净利」较好的那个方向
+        self.fire_ms: Deque[float] = deque(maxlen=200)
+        self.counters = self._zero_counters()
+        self.block_note = ""
+        self.last_order: Dict[str, Any] = {}
+        self.settle_scale = 1.0            # 等待时间的倍数（测试里设成 0）
         self._lt_connects = 0
-        self.settle_scale = 1.0            # 异常后读回持仓前的等待倍数（测试里设成 0）
+        self._last_trade_at = 0.0
         self._stop = asyncio.Event()
         self._tasks: List[asyncio.Task] = []
         self._jobs: set = set()
         self._seq = 0
 
-    # ================================================================ 规则
-    def _entry_rules(self, symbol: str) -> EntryRules:
-        s = self.cfg.strategy
-        e = s.entry
-        return EntryRules(mode=e.mode, min_net_bp=s.for_symbol(symbol, "min_net_bp", e.min_net_bp),
-                          fixed_entry_bp=s.for_symbol(symbol, "fixed_entry_bp", e.fixed_entry_bp),
-                          require_positive_spread=e.require_positive_spread,
-                          require_positive_net_to_zero=e.require_positive_net_to_zero,
-                          max_entry_bp=e.max_entry_bp)
+    @staticmethod
+    def _zero_totals() -> Dict[str, Any]:
+        return {"cycles": 0, "opens": 0, "net_usd": 0.0, "gross_usd": 0.0, "fee_usd": 0.0, "wins": 0,
+                "volume_entropy_usd": 0.0, "volume_lighter_usd": 0.0, "misses": 0, "halts": 0}
 
-    def _exit_rules(self, symbol: str) -> ExitRules:
-        s = self.cfg.strategy
-        x = s.exit
-        return ExitRules(take_profit_bp=s.for_symbol(symbol, "take_profit_bp", x.take_profit_bp),
-                         stop_loss_bp=x.stop_loss_bp, max_hold_sec=x.max_hold_sec,
-                         timeout_max_loss_bp=x.timeout_max_loss_bp)
+    @staticmethod
+    def _zero_counters() -> Dict[str, int]:
+        return {"sync": 0, "signals": 0, "phantom": 0, "noalign": 0, "blocked": 0, "fired": 0}
 
-    def _order_usd(self, symbol: str) -> float:
-        return self.cfg.strategy.for_symbol(symbol, "order_usd", self.cfg.strategy.order_usd)
+    # ================================================================ 基本
+    @property
+    def mode(self) -> str:
+        return "live" if self.live else "paper"
 
-    def opening_blocked(self, now: float) -> str:
-        """现在不能开新仓的原因；能开返回空串。"""
-        if self.paused:
-            return self.paused
-        if self.store.paused_by_file():
-            return "data/PAUSE 文件存在"
-        limit = self.cfg.strategy.max_daily_loss_usd
-        if limit > 0 and self.daily["net_usd"] <= -limit:
-            return f"今天（UTC）已实现亏损 {self.daily['net_usd']:.2f} 美元，达到上限 {limit:g}"
-        session = us_session(now)
-        if session not in self.cfg.strategy.trade_sessions:
-            return f"现在是美股 {session} 时段，不在 trade_sessions 里"
-        held = sum(1 for s in self.syms.values() if s.position is not None or s.busy)
-        if held >= self.cfg.strategy.max_open:
-            return f"已有 {held} 笔持仓 / 在途，达到 max_open"
-        short = self._margin_short()
-        if short:
-            return short
-        return ""
+    @property
+    def active(self) -> Optional[Sym]:
+        return self.syms.get(self.s.symbol)
 
-    def _margin_short(self) -> str:
-        """实盘：按最近一次读到的余额，哪一家的可用保证金连一笔都不够（读不到余额时不拦）。"""
-        if not self.cfg.live or not self.balances or "error" in self.balances:
-            return ""
-        need = self.cfg.strategy.order_usd / max(1, self.cfg.strategy.leverage) * 1.2
-        entropy = self.balances.get("entropy") or {}
-        available: Optional[float] = None
-        if "usdc_available" in entropy:                      # 统一账户 / 组合保证金
-            available = float(entropy["usdc_available"])
-        elif entropy.get("account_mode") == "disabled":      # 标准账户：每个 dex 的保证金分开
-            dexes = [v for k, v in entropy.items() if k.startswith("dex_") and isinstance(v, dict)]
-            if dexes:
-                available = min(float(d.get("withdrawable") or 0) for d in dexes)
-        # 其它模式（如 dexAbstraction，交易所会自动从主账户划保证金）不拦：算不准就不猜
-        if available is not None and available < need:
-            return f"Entropy 可用保证金 {available:.2f} 不够开一笔（要约 {need:.2f}）"
-        lighter = self.balances.get("lighter") or {}
-        if "available_balance" in lighter and float(lighter["available_balance"]) < need:
-            return f"Lighter 可用保证金 {float(lighter['available_balance']):.2f} 不够开一笔（要约 {need:.2f}）"
-        return ""
+    def _state_file(self) -> str:
+        return f"state-{self.mode}.json"
 
-    # ================================================================ 行情回调
+    def _books(self, sym: Sym) -> Tuple[Optional[LocalBook], Optional[LocalBook]]:
+        return self.hl_feed.book(sym.pair.hl.coin), self.lt_feed.book(sym.pair.lt.market_id)
+
+    def _ref_price(self, sym: Sym) -> float:
+        hl_book, lt_book = self._books(sym)
+        mids = [b.mid() for b in (hl_book, lt_book) if b is not None]
+        mids = [m for m in mids if m]
+        if mids:
+            return sum(mids) / len(mids)
+        return float(sym.pair.hl.mark_px or sym.pair.lt.last_px or 0.0)
+
+    def _next_id(self, symbol: str) -> str:
+        self._seq += 1
+        return f"{time.strftime('%m%d%H%M%S', time.gmtime())}-{symbol}-{self._seq}"
+
+    def _roll_day(self, now: float) -> None:
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        if self.daily["date"] != day:
+            self.daily = {"date": day, "net_usd": 0.0, "cycles": 0}
+
+    def _note(self, text: str, level: str = "info") -> None:
+        (log.error if level == "error" else log.info)("%s", text)
+        self.alerts.appendleft({"ts": time.time(), "at": beijing(time.time()), "level": level, "text": text})
+
+    # ================================================================ 换券商 / 读写状态
+    def set_brokers(self, hl: Broker, lt: Broker, live: bool, connected: bool = True) -> None:
+        """换成纸面或实盘的下单通道，并读回那个模式上次留下的状态。只能在没有单子在途时调用。"""
+        self.hl, self.lt, self.live, self.connected = hl, lt, live, connected
+        self._load_state()
+
+    def _load_state(self) -> None:
+        raw = self.store.load_state(self._state_file())
+        self.lots = []
+        for item in raw.get("lots") or []:
+            try:
+                lot = Position.from_json(item)
+            except (KeyError, ValueError, ArithmeticError, TypeError) as error:
+                log.error("状态文件里有一单读不懂（%s），丢掉；实盘请点「重新核对」", error)
+                continue
+            if lot.symbol in self.syms:
+                self.lots.append(lot)
+        if self.lots:
+            symbol = self.lots[0].symbol
+            self.lots = [l for l in self.lots if l.symbol == symbol and l.direction == self.lots[0].direction]
+            self.s.symbol = symbol
+        self.totals = self._zero_totals()
+        for key, value in (raw.get("totals") or {}).items():
+            if key in self.totals and isinstance(value, (int, float)):
+                self.totals[key] = value
+        self._roll_day(time.time())
+        saved = raw.get("daily") or {}
+        if saved.get("date") == self.daily["date"]:
+            self.daily.update({"net_usd": float(saved.get("net_usd") or 0), "cycles": int(saved.get("cycles") or 0)})
+        self.halt_reason = str(raw.get("halt_reason") or "")
+        self.desired = raw.get("desired") if raw.get("desired") in (RUNNING, DRAINING) else STOPPED
+        self.state = HALTED if self.halt_reason else STOPPED
+        self._seq = int(raw.get("seq") or 0)
+        self.recent = deque(self.store.read_trades(limit=80)[::-1], maxlen=80)
+        self.rejects = 0
+        self.balances, self.real = {}, {}
+        if not self.live:      # 纸面：把没平的纸面仓位放回模拟券商
+            for broker, venue in ((self.hl, HL), (self.lt, LT)):
+                reset, seed = getattr(broker, "reset", None), getattr(broker, "seed", None)
+                if not reset or not seed:
+                    continue
+                reset()
+                qty, value = self._lots_total(venue)
+                if qty != 0:
+                    seed(self.lots[0].symbol, qty, abs(value / float(qty)))
+
+    def _lots_total(self, venue: str) -> Tuple[Decimal, float]:
+        """这一家按脚本记录应有的带符号仓位，以及带符号的开仓额。"""
+        qty, value = Decimal(0), 0.0
+        for lot in self.lots:
+            sign = Decimal(1) if (lot.direction == LONG_HL) == (venue == HL) else Decimal(-1)
+            size = lot.qty_hl if venue == HL else lot.qty_lt
+            qty += size * sign
+            value += float(size * sign) * (lot.hl_px if venue == HL else lot.lt_px)
+        return qty, value
+
+    def save_state(self) -> None:
+        state = {"saved_at": time.time(), "mode": self.mode, "symbol": self.s.symbol, "desired": self.desired,
+                 "halt_reason": self.halt_reason, "seq": self._seq, "daily": self.daily, "totals": self.totals,
+                 "lots": [lot.to_json() for lot in self.lots]}
+        try:
+            self.store.save_state(state, self._state_file())
+        except OSError as error:
+            log.error("状态落盘失败：%s", error)
+
+    # ================================================================ 行情回调（热路径）
     def on_update(self, venue: str, key: str) -> None:
         symbol = self.by_coin.get(key) if venue == HL else self.by_market.get(key)
         if symbol is None:
             return
         sym = self.syms[symbol]
-        pair = sym.pair
-        hl_book = self.hl_feed.book(pair.hl.coin)
-        lt_book = self.lt_feed.book(pair.lt.market_id)
+        hl_book, lt_book = self._books(sym)
+        active = symbol == self.s.symbol
         if venue == HL:
             sym.n_hl += 1
             if hl_book is not None:
                 self.lag.add(hl_book.lag_ms)
         else:
             sym.n_lt += 1
-            if self._lt_connects != self.lt_feed.stats.connects:      # Lighter 重连过：旧的回看记录全部作废
-                self._lt_connects = self.lt_feed.stats.connects
-                for other in self.syms.values():
-                    other.tape.clear()
-            if lt_book is not None:
-                self._record_tape(sym, lt_book)
+            if active:
+                if self._lt_connects != self.lt_feed.stats.connects:      # Lighter 重连过：旧的回看记录作废
+                    self._lt_connects = self.lt_feed.stats.connects
+                    sym.tape.clear()
+                if lt_book is not None:
+                    self._record_tape(sym, lt_book)
         if hl_book is None or lt_book is None:
             return
         skew_ns = abs(hl_book.recv_ns - lt_book.recv_ns)
-        if skew_ns > self.sync_ns:
+        if skew_ns > self.s.sync_ms * 1e6:
+            return
+        sym.n_sync += 1
+        if not active:
             return
         try:
             self._on_synced(sym, hl_book, lt_book, skew_ns / 1e6, max(hl_book.recv_ns, lt_book.recv_ns))
@@ -288,7 +366,7 @@ class Engine:
             ts = tape[-1][0]
         tape.append((ts, [(p, book.bids[p]) for p in bid_keys], [(p, book.asks[p]) for p in ask_keys]))
         cutoff = ts - 3000.0
-        while len(tape) >= 2 and tape[1][0] <= cutoff:     # 留住 cutoff 之前的最后一条：cutoff 之后任意时刻的盘口都查得到
+        while len(tape) >= 2 and tape[1][0] <= cutoff:     # 留住 cutoff 之前的最后一条
             tape.popleft()
 
     @staticmethod
@@ -297,22 +375,15 @@ class Engine:
         tape = sym.tape
         if not tape or tape[0][0] > ts_ms:
             return None
-        chosen = None
         for row in reversed(tape):
             if row[0] <= ts_ms:
-                chosen = row
-                break
-        if chosen is None:
-            return None
-        book = LocalBook()
-        book.replace(chosen[1], chosen[2])
-        return book
+                book = LocalBook()
+                book.replace(row[1], row[2])
+                return book
+        return None
 
     def _aligned_time_ms(self, hl_book: LocalBook, now_ms: float) -> float:
-        """Entropy 这份盘口「确知有效」的最晚时刻（交易所时间）。
-
-        刚到的那条：它自己的时间戳。已经安静了一阵：现在 − 推送延迟 P90（这之前要是变过，推送早该到了）。
-        """
+        """Entropy 这份盘口「确知有效」的最晚时刻：刚到的看它自己的时间戳；安静了一阵的看 现在 − 推送延迟 P90。"""
         known_until = now_ms - self.lag.p90
         if hl_book.source_ms:
             return max(float(hl_book.source_ms), known_until)
@@ -327,218 +398,390 @@ class Engine:
             return None
         return D(worst * (1 + slip_bp / 1e4) if is_buy else worst * (1 - slip_bp / 1e4))
 
-    # ================================================================ 同步样本
+    @staticmethod
+    def _depth(book: LocalBook, is_buy: bool, limit: float) -> float:
+        side = book.asks if is_buy else book.bids
+        if is_buy:
+            return sum(size for price, size in side.items() if price <= limit)
+        return sum(size for price, size in side.items() if price >= limit)
+
     def _on_synced(self, sym: Sym, hl_book: LocalBook, lt_book: LocalBook, skew_ms: float, signal_ns: int) -> None:
         now = time.time()
+        s = self.s
         pair = sym.pair
-        symbol = pair.symbol
-        sym.n_sync += 1
+        self.counters["sync"] += 1
         sym.last_sync_at = now
         hl_mid, lt_mid = hl_book.mid(), lt_book.mid()
         if hl_mid is None or lt_mid is None:
             return
         ref = (hl_mid + lt_mid) / 2.0
-        normal = self.baseline.normal(symbol, now)
-        normal_bp = normal.median if normal else None
-        qty = pair.common_qty(self._order_usd(symbol), ref)
+        normal_bp = sym.basis.median() if sym.basis.count >= s.baseline_samples else None
+        qty = pair.common_qty(s.order_usd, ref)
         quote = make_quote(hl_book, lt_book, float(qty)) if qty is not None else None
-        rules = self._entry_rules(symbol)
         fees_bp = pair.fee_round_trip_bp
-        views = entry_views(quote, fees_bp, normal_bp, rules) if quote else []
-
-        aligned_book: Optional[LocalBook] = None
-        aligned_quote: Optional[Quote] = None
-        if quote is not None:
-            aligned_book = self._lt_book_at(sym, self._aligned_time_ms(hl_book, now * 1000))
-            if aligned_book is not None:
-                aligned_quote = make_quote(hl_book, aligned_book, float(qty))
-
+        rules = EntryRules(mode="auto", min_net_bp=s.profit_bp, require_positive_spread=False,
+                           require_positive_net_to_zero=False, max_entry_bp=s.max_entry_bp)
+        views = [entry_view(quote, d, fees_bp, normal_bp, rules) for d in DIRECTIONS] if quote else []
         sym.last = {
             "ts": now, "skew_ms": round(skew_ms, 2), "hl_bid": hl_book.best_bid(), "hl_ask": hl_book.best_ask(),
             "lt_bid": lt_book.best_bid(), "lt_ask": lt_book.best_ask(),
             "basis_bp": round((hl_mid - lt_mid) / ref * 1e4, 3), "normal_bp": normal_bp,
-            "qty": str(qty) if qty is not None else None,
+            "qty": str(qty) if qty is not None else None, "fees_bp": round(fees_bp, 3),
             "views": [v.view() for v in views],
-            "note": "" if quote else ("金额不够最小下单量" if qty is None else "盘口深度不够这笔金额"),
+            "note": "" if quote else ("单笔金额不够这个币的最小下单量" if qty is None else "盘口深度不够这笔金额"),
         }
-        self._maybe_sample(sym, hl_book, lt_book, quote, aligned_quote, normal_bp, fees_bp, skew_ms, now)
+        if views and normal_bp is not None:
+            self.calib.append(max(v.net_normal_bp for v in views if v.net_normal_bp is not None))
+        self._maybe_sample(sym, hl_book, lt_book, quote, normal_bp, fees_bp, skew_ms, now)
 
-        if sym.busy:
+        if self.busy or self.state not in (RUNNING, DRAINING) or now < self.cooldown_until:
             return
-        if sym.position is not None:
-            self._check_exit(sym, hl_book, lt_book, aligned_book, skew_ms, signal_ns, now)
+        lots = self.lots
+        fee_hl, fee_lt = float(pair.fee_hl), float(pair.fee_lt)
+        # ---- 能不能平一单：挑现在平掉最赚的那一单 ----
+        close_lot: Optional[Position] = None
+        close_mark: Optional[Mark] = None
+        if lots:
+            best = max(lots, key=lambda lot: lot.fill_entry_bp)
+            best_quote = make_quote(hl_book, lt_book, best.max_qty) if best.max_qty > 0 else None
+            if best_quote is not None:
+                mark = mark_position(best, best_quote, fee_hl, fee_lt)
+                sym.last["close_mark"] = mark.view()
+                if mark.net_bp >= s.profit_bp:
+                    close_lot, close_mark = best, mark
+        # ---- 能不能再开一单 ----
+        open_view: Optional[EntryView] = None
+        if self.state == RUNNING and views and normal_bp is not None and len(lots) < s.max_units:
+            held = lots[0].direction if lots else None
+            good = [v for v in views if v.ok and (held is None or v.direction == held)]
+            if good:
+                open_view = max(good, key=lambda v: v.excess_bp)
+        if open_view is None and close_lot is None:
             return
-        if quote is None or qty is None:
-            sym.hold.clear()
-            return
-        best = pick_entry(views)
-        if best is None:
-            sym.hold.clear()
-            return
-        sym.n_raw += 1
-        guard = self.cfg.strategy.lag_guard
-        aligned_view: Optional[EntryView] = None
-        if aligned_quote is None:
-            # Lighter 的回看记录还够不到那个时刻（刚启动 / 刚重连）：没法核对，这次不下单
-            sym.n_noalign += 1
-            if guard:
-                sym.hold.clear()
+        self.counters["signals"] += 1
+        aligned_book: Optional[LocalBook] = None
+        if s.lag_guard:
+            aligned_book = self._lt_book_at(sym, self._aligned_time_ms(hl_book, now * 1000))
+            if aligned_book is None:        # Lighter 的回看记录还够不到那个时刻（刚启动 / 刚重连）：没法核对，这次不下单
+                self.counters["noalign"] += 1
                 return
-        else:
-            aligned_view = entry_view(aligned_quote, best.direction, fees_bp, normal_bp, rules)
-            if not aligned_view.ok:
-                sym.n_phantom += 1
-                sym.last["phantom"] = now
-                if guard:
-                    sym.hold.clear()
-                    return
-        if sym.lock or now < sym.cooldown_until or self.opening_blocked(now):
-            sym.hold.clear()
+        order = []
+        if close_lot is not None and close_mark is not None:
+            order.append(("close", close_mark.net_bp - s.profit_bp))
+        if open_view is not None:
+            order.append(("open", open_view.excess_bp))
+        order.sort(key=lambda item: item[1], reverse=True)      # 两个都成立：先做超出门槛多的那个
+        for kind, _ in order:
+            plan: Optional[Plan] = None
+            if kind == "close":
+                assert close_lot is not None
+                if s.lag_guard:
+                    aligned_quote = make_quote(hl_book, aligned_book, close_lot.max_qty)
+                    if aligned_quote is None or \
+                            mark_position(close_lot, aligned_quote, fee_hl, fee_lt).net_bp < s.profit_bp:
+                        self.counters["phantom"] += 1
+                        continue
+                plan = self._close_plan(close_lot, hl_book, lt_book, "take_profit", skew_ms, signal_ns, close_mark)
+            else:
+                assert open_view is not None and qty is not None and quote is not None
+                if s.lag_guard:
+                    aligned_quote = make_quote(hl_book, aligned_book, float(qty))
+                    if aligned_quote is None or \
+                            not entry_view(aligned_quote, open_view.direction, fees_bp, normal_bp, rules).ok:
+                        self.counters["phantom"] += 1
+                        continue
+                blocked = self._open_blocked()
+                if blocked:
+                    self.block_note = blocked
+                    continue
+                plan = self._open_plan(open_view, qty, hl_book, lt_book, quote.ref, normal_bp, skew_ms, signal_ns)
+            if plan is None:
+                continue
+            why = self._preflight(plan, hl_book, lt_book)
+            if why:
+                self.counters["blocked"] += 1
+                self.block_note = why
+                continue
+            self.block_note = ""
+            self._fire(plan)
             return
-        mono = time.monotonic()
-        started = sym.hold.get(best.direction)
-        if started is None:
-            sym.hold = {best.direction: mono}
-            started = mono
-        if (mono - started) * 1000.0 < self.cfg.strategy.entry.hold_ms:
-            return
-        slip = self.cfg.execution.ioc_slippage_bp
-        hl_buy = best.direction == LONG_HL
-        lt_buy = best.direction == LONG_LT
+
+    def _open_plan(self, view: EntryView, qty: Decimal, hl_book: LocalBook, lt_book: LocalBook, ref: float,
+                   normal_bp: Optional[float], skew_ms: float, signal_ns: int) -> Optional[Plan]:
+        slip = self.s.slippage_bp
+        hl_buy = view.direction == LONG_HL
+        lt_buy = view.direction == LONG_LT
         hl_limit = self._limit(hl_book, hl_buy, float(qty), slip)
         lt_limit = self._limit(lt_book, lt_buy, float(qty), slip)
         if hl_limit is None or lt_limit is None:
-            return
-        plan = OpenPlan(direction=best.direction, qty=qty, hl_buy=hl_buy, lt_buy=lt_buy, hl_limit=hl_limit,
-                        lt_limit=lt_limit, view=best, aligned=aligned_view, normal_bp=normal_bp,
-                        skew_ms=skew_ms, signal_ns=signal_ns, quote=quote)
-        sym.busy = True
-        sym.hold.clear()
-        sym.n_fire += 1
-        self._spawn(self._open(sym, plan))
+            return None
+        return Plan(kind="open", direction=view.direction, qty_hl=qty, qty_lt=qty, hl_buy=hl_buy, lt_buy=lt_buy,
+                    hl_limit=hl_limit, lt_limit=lt_limit, ref=ref, signal_ns=signal_ns, skew_ms=skew_ms,
+                    view=view, normal_bp=normal_bp)
 
-    def _check_exit(self, sym: Sym, hl_book: LocalBook, lt_book: LocalBook, aligned_book: Optional[LocalBook],
-                    skew_ms: float, signal_ns: int, now: float) -> None:
-        position = sym.position
-        assert position is not None
-        if sym.lock:
-            return
-        pair = sym.pair
-        quote = make_quote(hl_book, lt_book, position.max_qty)
-        if quote is None:
-            sym.last["mark"] = None
-            return
-        fee_hl, fee_lt = float(pair.fee_hl), float(pair.fee_lt)
-        mark = mark_position(position, quote, fee_hl, fee_lt)
-        sym.last["mark"] = mark.view()
-        rules = self._exit_rules(pair.symbol)
-        held = now - position.opened_at
-        reason = exit_reason(mark.net_bp, held, rules)
-        if reason is None:
-            return
-        if self.cfg.strategy.lag_guard:
-            # 对齐口径也得成立（不然就是 Entropy 行情滞后造成的假盈利 / 假止损）
-            if aligned_book is None:
-                aligned_book = self._lt_book_at(sym, self._aligned_time_ms(hl_book, now * 1000))
-            aligned_quote = make_quote(hl_book, aligned_book, position.max_qty) if aligned_book is not None else None
-            if aligned_quote is None:
-                return
-            aligned_mark = mark_position(position, aligned_quote, fee_hl, fee_lt)
-            if exit_reason(aligned_mark.net_bp, held, rules) != reason:
-                sym.n_phantom += 1
-                return
-        self._fire_close(sym, reason, hl_book, lt_book, mark, skew_ms, signal_ns)
+    def _close_plan(self, lot: Position, hl_book: LocalBook, lt_book: LocalBook, reason: str, skew_ms: float,
+                    signal_ns: int, mark: Optional[Mark]) -> Optional[Plan]:
+        if lot.qty_hl <= 0 or lot.qty_lt <= 0:
+            return None
+        slip = self.s.slippage_bp
+        hl_buy = lot.direction == LONG_LT       # Entropy 腿是空 → 买回
+        lt_buy = lot.direction == LONG_HL
+        hl_limit = self._limit(hl_book, hl_buy, float(lot.qty_hl), slip)
+        lt_limit = self._limit(lt_book, lt_buy, float(lot.qty_lt), slip)
+        hl_mid, lt_mid = hl_book.mid(), lt_book.mid()
+        if hl_limit is None or lt_limit is None or hl_mid is None or lt_mid is None:
+            return None
+        return Plan(kind="close", direction=lot.direction, qty_hl=lot.qty_hl, qty_lt=lot.qty_lt, hl_buy=hl_buy,
+                    lt_buy=lt_buy, hl_limit=hl_limit, lt_limit=lt_limit, ref=(hl_mid + lt_mid) / 2.0,
+                    signal_ns=signal_ns, skew_ms=skew_ms, reason=reason, lot=lot, mark=mark)
 
-    def _fire_close(self, sym: Sym, reason: str, hl_book: LocalBook, lt_book: LocalBook, mark: Optional[Mark],
-                    skew_ms: float, signal_ns: int) -> bool:
-        position = sym.position
-        if position is None or sym.busy:
-            return False
-        slip = self.cfg.execution.ioc_slippage_bp
-        hl_buy = position.direction == LONG_LT     # Entropy 腿是空 → 买回
-        lt_buy = position.direction == LONG_HL
-        hl_limit = self._limit(hl_book, hl_buy, float(position.qty_hl), slip)
-        lt_limit = self._limit(lt_book, lt_buy, float(position.qty_lt), slip)
-        if hl_limit is None or lt_limit is None:
-            return False
-        plan = ClosePlan(reason=reason, hl_buy=hl_buy, lt_buy=lt_buy, hl_limit=hl_limit, lt_limit=lt_limit,
-                         mark=mark, skew_ms=skew_ms, signal_ns=signal_ns)
-        sym.busy = True
-        self._spawn(self._close(sym, plan))
-        return True
+    # ================================================================ 发单前的本地检查（从源头挡单腿）
+    def _margin_short(self) -> str:
+        if not self.live or not self.balances or "error" in self.balances:
+            return ""
+        need = self.s.order_usd / max(1, self.s.leverage) * 1.2
+        for name, key in (("Entropy", "entropy"), ("Lighter", "lighter")):
+            available = (self.balances.get(key) or {}).get("available")
+            if available is not None and available < need:
+                return f"{name} 可用保证金 {available:.2f} 不够再开一单（要约 {need:.2f}）"
+        return ""
 
-    def _maybe_sample(self, sym: Sym, hl_book: LocalBook, lt_book: LocalBook, quote: Optional[Quote],
-                      aligned: Optional[Quote], normal_bp: Optional[float], fees_bp: float, skew_ms: float,
-                      now: float) -> None:
-        if not self.cfg.record_samples or now - sym.last_sample_at < self.cfg.sample_interval_sec:
-            return
-        sym.last_sample_at = now
-        hl_sizes = hl_book.top_sizes() or (None, None)
+    def _open_blocked(self) -> str:
+        """不看盘口也知道现在不该开的原因（都是本地已有的数，不发任何请求）。"""
+        s = self.s
+        limit = s.max_daily_loss_usd
+        if limit > 0 and self.daily["net_usd"] <= -limit:
+            return f"今天（UTC）已实现亏损 {self.daily['net_usd']:.2f} 美元，到上限 {limit:g} 了，只平不开"
+        sym = self.active
+        if sym is not None and sym.pair.hl.coin in self.oi_capped:
+            return "Entropy 这个合约的总持仓量到上限了，交易所不收新开仓单"
+        if sym is not None and sym.pair.symbol in self.lt_no_open:
+            return self.lt_no_open[sym.pair.symbol]
+        if self.live and not self.connected:
+            return "实盘没连上"
+        return self._margin_short()
 
-        def r(value: Optional[float], digits: int = 3) -> Any:
-            return "" if value is None else round(value, digits)
+    def opening_blocked(self) -> str:
+        """给面板看的：现在为什么不开仓。能开返回空串。"""
+        if self.state != RUNNING:
+            return STATE_TEXT[self.state]
+        sym = self.active
+        if sym is None:
+            return "没选币种"
+        if sym.basis.count < self.s.baseline_samples:
+            return f"正在采集基准样本 {sym.basis.count}/{self.s.baseline_samples}，够了自动开始"
+        if len(self.lots) >= self.s.max_units:
+            return f"已经 {len(self.lots)} 单，到上限了，只平不开"
+        return self.lt_no_trade.get(sym.pair.symbol) or self._open_blocked()
 
-        row: Dict[str, Any] = {
-            "ts_ms": int(now * 1000), "symbol": sym.pair.symbol, "skew_ms": round(skew_ms, 2),
-            "hl_bid": hl_book.best_bid(), "hl_ask": hl_book.best_ask(),
-            "lt_bid": lt_book.best_bid(), "lt_ask": lt_book.best_ask(),
-            "hl_bid_sz": hl_sizes[0], "hl_ask_sz": hl_sizes[1],
-            "basis_bp": r(mid_basis_bp(hl_book, lt_book)), "fees_bp": r(fees_bp), "normal_bp": r(normal_bp),
-            "hl_lag_ms": r(hl_book.lag_ms, 0), "lt_lag_ms": r(lt_book.lag_ms, 0),
-        }
-        if quote is not None:
-            e_lt, e_hl = quote.entry_bp(LONG_LT), quote.entry_bp(LONG_HL)
-            cross = quote.exit_cross_bp(LONG_LT)
-            row.update({"qty": quote.qty, "entry_long_lt_bp": r(e_lt), "entry_long_hl_bp": r(e_hl),
-                        "exit_cross_bp": r(cross)})
-            if normal_bp is not None:
-                row["net_normal_long_lt_bp"] = r(e_lt - cross - fees_bp - normal_bp)
-                row["net_normal_long_hl_bp"] = r(e_hl - quote.exit_cross_bp(LONG_HL) - fees_bp + normal_bp)
-        if aligned is not None:
-            row["al_entry_long_lt_bp"] = r(aligned.entry_bp(LONG_LT))
-            row["al_entry_long_hl_bp"] = r(aligned.entry_bp(LONG_HL))
+    def _preflight(self, plan: Plan, hl_book: LocalBook, lt_book: LocalBook) -> str:
+        stopped = self.lt_no_trade.get(plan.lot.symbol if plan.lot else self.s.symbol)
+        if stopped:
+            return stopped + "，不发单"
+        now_ns = time.monotonic_ns()
+        for name, feed in (("Entropy", self.hl_feed), ("Lighter", self.lt_feed)):
+            last = feed.stats.last_msg_ns
+            if not last or (now_ns - last) / 1e9 > 6.0:
+                return f"{name} 行情超过 6 秒没动静，不发单"
+        factor = self.s.depth_factor
+        if self._depth(hl_book, plan.hl_buy, float(plan.hl_limit)) < float(plan.qty_hl) * factor:
+            return "Entropy 盘口这一档的量不够（要 ≥ 下单量 × 深度倍数），不发单"
+        if self._depth(lt_book, plan.lt_buy, float(plan.lt_limit)) < float(plan.qty_lt) * factor:
+            return "Lighter 限价以内的深度不够，不发单"
+        for broker in (self.hl, self.lt):
+            why = broker.why_not_ready()
+            if why:
+                return why + "，不发单"
+        return ""
+
+    # ================================================================ 发单
+    def _launch(self, plan: Plan) -> Tuple[asyncio.Future, Optional[asyncio.Future], float]:
+        pair = self.syms[plan.lot.symbol if plan.lot else self.s.symbol].pair
+        reduce_only = plan.kind == "close"
+        t_hl = asyncio.ensure_future(self.hl.place_ioc(pair, plan.hl_buy, plan.qty_hl, plan.hl_limit, reduce_only))
+        t_lt = None
+        if self.s.exec_mode != "hl_first":
+            t_lt = asyncio.ensure_future(self.lt.place_ioc(pair, plan.lt_buy, plan.qty_lt, plan.lt_limit, reduce_only))
+        fire_ms = (time.monotonic_ns() - plan.signal_ns) / 1e6 if plan.signal_ns else 0.0
+        return t_hl, t_lt, fire_ms
+
+    def _fire(self, plan: Plan) -> None:
+        """信号成立：立刻把两张单的任务建好（行情循环随即让出事件循环，请求马上写出），收尾放到后面。"""
+        self.busy = True
+        self.counters["fired"] += 1
+        t_hl, t_lt, fire_ms = self._launch(plan)
+        self.fire_ms.append(fire_ms)
+        job = asyncio.ensure_future(self._finish(plan, t_hl, t_lt, fire_ms))
+        self._jobs.add(job)
+        job.add_done_callback(self._jobs.discard)
+
+    async def _execute(self, plan: Plan) -> None:
+        self.busy = True
+        t_hl, t_lt, fire_ms = self._launch(plan)
+        await self._finish(plan, t_hl, t_lt, fire_ms)
+
+    async def _second_leg(self, pair: Pair, plan: Plan, qty: Decimal) -> LegResult:
+        if qty <= 0:
+            return LegResult(venue=LT, status=UNFILLED, is_buy=plan.lt_buy, req_qty=Decimal(0),
+                             detail="Entropy 成交量不够 Lighter 的最小步长，没有发")
+        book = self.lt_feed.book(pair.lt.market_id)
+        limit = self._limit(book, plan.lt_buy, float(qty), self.s.slippage_bp) \
+            if book is not None and book.top() is not None else None
+        return await self.lt.place_ioc(pair, plan.lt_buy, qty, limit or plan.lt_limit, plan.kind == "close")
+
+    async def _finish(self, plan: Plan, t_hl: asyncio.Future, t_lt: Optional[asyncio.Future], fire_ms: float) -> None:
+        pair = self.syms[plan.lot.symbol if plan.lot else self.s.symbol].pair
+        legs: List[LegResult] = []
         try:
-            self.store.sample(row, now)
-        except OSError as error:
-            log.warning("写样本失败：%s", error)
-
-    # ================================================================ 小工具
-    def _spawn(self, coro) -> None:
-        task = asyncio.create_task(coro)
-        self._jobs.add(task)
-        task.add_done_callback(self._jobs.discard)
-
-    def _next_id(self, symbol: str) -> str:
-        self._seq += 1
-        return f"{time.strftime('%m%d%H%M%S', time.gmtime())}-{symbol}-{self._seq}"
+            if t_lt is None:          # hl_first：Entropy 成交了，再按它的实际成交量发 Lighter
+                hl_res = await t_hl
+                legs.append(hl_res)
+                self.lt.hint_elapsed(hl_res.done_ms)
+                if hl_res.definitive and hl_res.filled_qty > 0:
+                    want = plan.qty_lt if hl_res.filled_qty >= plan.qty_hl \
+                        else min(plan.qty_lt, venue_qty(pair, LT, hl_res.filled_qty))
+                    legs.append(await self._second_leg(pair, plan, want))
+            else:
+                results = await asyncio.gather(t_hl, t_lt, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, LegResult):
+                        legs.append(result)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+            await self._settle(plan, pair, legs, fire_ms)
+        except Exception as error:  # noqa: BLE001
+            log.exception("%s 下单流程出错", pair.symbol)
+            await self._halt(f"下单流程里程序出错（{type(error).__name__}），两家的成交情况不确定", pair,
+                             [self._leg_dict(pair, leg, plan.kind) for leg in legs])
+        finally:
+            self.busy = False
+            self._last_trade_at = time.time()
+            self.cooldown_until = max(self.cooldown_until, time.time() + self.s.cooldown_ms / 1000.0)
+            self.save_state()
+            for broker in (self.hl, self.lt):       # nonce 要是脏了，现在就读好，别拖到下一单
+                task = asyncio.ensure_future(broker.freshen())
+                self._jobs.add(task)
+                task.add_done_callback(self._jobs.discard)
 
     def _leg_dict(self, pair: Pair, leg: LegResult, stage: str) -> Dict[str, Any]:
         fee, estimated = leg.fee_usd, False
         if fee is None:
-            rate = float(pair.fee_hl if leg.venue == HL else pair.fee_lt)
-            fee, estimated = rate * leg.notional, True
-        return {"v": leg.venue, "buy": leg.is_buy, "qty": str(leg.filled_qty), "px": leg.avg_px, "fee": fee,
-                "est": estimated, "stage": stage, "status": leg.status, "oid": leg.order_id,
-                "sent_ms": leg.sent_wall_ms, "send_ms": round(leg.send_ms, 2), "done_ms": round(leg.done_ms, 1),
-                "limit": str(leg.limit_px) if leg.limit_px is not None else None, "detail": leg.detail}
+            fee = float(pair.fee_hl if leg.venue == HL else pair.fee_lt) * leg.notional
+            estimated = self.live and leg.filled_qty > 0 and fee > 0
+        return {"v": leg.venue, "buy": leg.is_buy, "qty": str(leg.filled_qty), "req": str(leg.req_qty),
+                "px": leg.avg_px, "fee": fee, "est": estimated, "stage": stage, "status": leg.status,
+                "oid": leg.order_id, "sent_ms": leg.sent_wall_ms, "send_ms": round(leg.send_ms, 2),
+                "done_ms": round(leg.done_ms, 1), "limit": str(leg.limit_px) if leg.limit_px is not None else None,
+                "detail": leg.detail}
 
     @staticmethod
-    def _totals(legs: List[LegResult], venue: str) -> Tuple[Decimal, float]:
-        """这一家这一批腿的 (成交量合计, 成交均价)。"""
-        filled = Decimal(0)
-        value = 0.0
-        for leg in legs:
-            if leg.venue == venue and leg.filled_qty > 0 and leg.avg_px:
-                filled += leg.filled_qty
-                value += float(leg.filled_qty) * leg.avg_px
-        return filled, (value / float(filled) if filled > 0 else 0.0)
+    def _fills_text(dicts: List[Dict[str, Any]]) -> str:
+        return "；".join(
+            f"{VENUE_NAMES[d['v']]} {'买' if d['buy'] else '卖'} 成交 {d['qty']}/{d.get('req', '?')}"
+            f"{'@%.6g' % d['px'] if d.get('px') else ''}（{d['status']}{'：' + d['detail'] if d.get('detail') else ''}）"
+            for d in dicts) or "没有发出任何单"
+
+    async def _settle(self, plan: Plan, pair: Pair, legs: List[LegResult], fire_ms: float) -> None:
+        dicts = [self._leg_dict(pair, leg, plan.kind) for leg in legs]
+        hl_f = sum((l.filled_qty for l in legs if l.venue == HL), Decimal(0))
+        lt_f = sum((l.filled_qty for l in legs if l.venue == LT), Decimal(0))
+        self.totals["volume_entropy_usd"] += sum(l.notional for l in legs if l.venue == HL)
+        self.totals["volume_lighter_usd"] += sum(l.notional for l in legs if l.venue == LT)
+        self.last_order = {"at": beijing(time.time()), "kind": plan.kind, "fire_ms": round(fire_ms, 2),
+                           "skew_ms": round(plan.skew_ms, 2), "legs": dicts}
+        self.store.event("order", symbol=pair.symbol, action=plan.kind, direction=plan.direction, reason=plan.reason,
+                         fire_ms=round(fire_ms, 2), skew_ms=round(plan.skew_ms, 2), exec_mode=self.s.exec_mode,
+                         signal=plan.view.view() if plan.view else None, mark=plan.mark.view() if plan.mark else None,
+                         normal_bp=plan.normal_bp, hl_lag_p50=round(self.lag.p50), legs=dicts)
+        if plan.kind == "close" and plan.lot is not None:
+            self._apply_close_fills(plan.lot, hl_f, lt_f, dicts, plan)
+        if any(not leg.definitive for leg in legs):
+            await self._halt("有一条腿结果不明（超时 / 应答读不懂），不知道成交了没有", pair, dicts)
+            return
+        if hl_f == 0 and lt_f == 0:
+            self.totals["misses"] += 1
+            rejected = [d for d in dicts if d["status"] == REJECTED]
+            if rejected:
+                self.rejects += 1
+                self.cooldown_until = time.time() + 15
+                detail = "；".join(f"{VENUE_NAMES[d['v']]}：{d['detail']}" for d in rejected)
+                if self.rejects >= self.s.max_rejects:
+                    await self._halt(f"连续 {self.rejects} 次下单被交易所拒绝（两边都没成交，没有留下仓位）：{detail}",
+                                     pair, dicts)
+                else:
+                    self._note(f"下单被拒（两边都没成交，没有留下仓位）：{detail}", "error")
+            else:
+                log.info("%s %s：两条腿都没成交，什么都没发生", pair.symbol, "开仓" if plan.kind == "open" else "平仓")
+            return
+        self.rejects = 0
+        dust = self.s.dust_usd
+        if plan.kind == "open":
+            if hl_f > 0 and lt_f > 0 and abs(float(hl_f - lt_f)) * plan.ref <= dust:
+                self._add_lot(plan, pair, legs, dicts, hl_f, lt_f, fire_ms)
+            else:
+                await self._halt(f"开仓单腿：Entropy 成交 {hl_f}，Lighter 成交 {lt_f}", pair, dicts)
+            return
+        lot = plan.lot
+        assert lot is not None
+        if lot.qty_hl <= 0 and lot.qty_lt <= 0:
+            self._record_cycle(pair, lot, plan.reason)
+        elif lot.qty_hl > 0 and lot.qty_lt > 0 and abs(float(lot.qty_hl - lot.qty_lt)) * plan.ref <= dust:
+            log.warning("%s 这一单只平掉一部分（Entropy 平 %s、Lighter 平 %s），剩下的两腿还对冲着，下次接着平",
+                        pair.symbol, hl_f, lt_f)
+        else:
+            await self._halt(f"平仓单腿：Entropy 平了 {hl_f}，Lighter 平了 {lt_f}", pair, dicts)
+
+    def _add_lot(self, plan: Plan, pair: Pair, legs: List[LegResult], dicts: List[Dict[str, Any]],
+                 hl_f: Decimal, lt_f: Decimal, fire_ms: float) -> None:
+        hl_value = sum(l.notional for l in legs if l.venue == HL)
+        lt_value = sum(l.notional for l in legs if l.venue == LT)
+        hl_px, lt_px = hl_value / float(hl_f), lt_value / float(lt_f)
+        fill_bp = fill_entry_bp(plan.direction, hl_px, lt_px)
+        view = plan.view
+        hl_leg = next(l for l in legs if l.venue == HL)
+        lt_leg = next(l for l in legs if l.venue == LT)
+        lot = Position(
+            id=self._next_id(pair.symbol), symbol=pair.symbol, direction=plan.direction, qty_hl=hl_f, qty_lt=lt_f,
+            hl_px=hl_px, lt_px=lt_px, open_fee_usd=sum(float(d["fee"] or 0) for d in dicts), opened_at=time.time(),
+            mode=self.mode, signal_entry_bp=view.entry_bp if view else fill_bp, fill_entry_bp=fill_bp,
+            normal_bp=plan.normal_bp, net_normal_bp=view.net_normal_bp if view else None,
+            fee_estimated=any(d["est"] for d in dicts),
+            extra={"legs": dicts, "open_skew_ms": round(plan.skew_ms, 2), "open_fire_ms": round(fire_ms, 2),
+                   "open_hl_ms": round(hl_leg.done_ms, 1), "open_lt_ms": round(lt_leg.done_ms, 1),
+                   "open_qty_hl": str(hl_f), "open_qty_lt": str(lt_f),
+                   "open_notional": (hl_value + lt_value) / 2.0})
+        self.lots.append(lot)
+        self.totals["opens"] += 1
+        for key in ("entropy", "lighter"):          # 余额 20 秒才读一次：这一单占掉的保证金先在本地扣掉，别等读数
+            side = self.balances.get(key) if isinstance(self.balances, dict) else None
+            if isinstance(side, dict) and side.get("available") is not None:
+                side["available"] -= lot.notional / max(1, self.s.leverage)
+        log.info("开一单 %s %s 数量 %s（现在 %d/%d 单）：发现价差 %.2fbp → 实际成交价差 %.2fbp（损耗 %.2fbp）；"
+                 "信号到发单 %.2fms；Entropy %s@%.6g %.0fms，Lighter %s@%.6g %.0fms",
+                 pair.symbol, DIRECTION_TEXT[plan.direction], hl_f, len(self.lots), self.s.max_units,
+                 lot.signal_entry_bp, fill_bp, lot.signal_entry_bp - fill_bp, fire_ms,
+                 "买" if plan.hl_buy else "卖", hl_px, hl_leg.done_ms, "买" if plan.lt_buy else "卖", lt_px,
+                 lt_leg.done_ms)
+
+    def _apply_close_fills(self, lot: Position, hl_f: Decimal, lt_f: Decimal, dicts: List[Dict[str, Any]],
+                           plan: Plan) -> None:
+        lot.extra.setdefault("legs", []).extend(dicts)
+        before = lot.max_qty
+        lot.qty_hl = max(lot.qty_hl - hl_f, Decimal(0))
+        lot.qty_lt = max(lot.qty_lt - lt_f, Decimal(0))
+        if before > 0:
+            lot.open_fee_usd *= lot.max_qty / before
+        hl_leg = next((d for d in dicts if d["v"] == HL), None)
+        lt_leg = next((d for d in dicts if d["v"] == LT), None)
+        lot.extra["close_hl_ms"] = hl_leg["done_ms"] if hl_leg else ""
+        lot.extra["close_lt_ms"] = lt_leg["done_ms"] if lt_leg else ""
+        lot.extra["close_signal_net_bp"] = plan.mark.net_bp if plan.mark else None
 
     @staticmethod
     def _cashflow(legs: List[Dict[str, Any]]) -> Tuple[float, float, bool, Dict[str, Decimal]]:
-        """整个周期所有成交的现金流：(价差盈亏, 手续费, 手续费里有没有估的, 各家净持仓)。"""
-        gross = 0.0
-        fees = 0.0
-        estimated = False
+        """这一单所有成交的现金流：(价差盈亏, 手续费, 手续费里有没有估的, 各家净持仓)。"""
+        gross, fees, estimated = 0.0, 0.0, False
         net = {HL: Decimal(0), LT: Decimal(0)}
         for leg in legs:
             qty = Decimal(str(leg.get("qty") or "0"))
@@ -551,388 +794,47 @@ class Engine:
             estimated = estimated or bool(leg.get("est"))
         return gross, fees, estimated, net
 
-    def _alert(self, symbol: str, text: str, **fields: Any) -> None:
-        log.error("【%s】%s", symbol, text)
-        self.alerts.appendleft({"ts": time.time(), "at": beijing(time.time()), "symbol": symbol, "text": text})
-        self.store.event("alert", symbol=symbol, text=text, **fields)
-
-    def _roll_day(self, now: float) -> None:
-        day = time.strftime("%Y-%m-%d", time.gmtime(now))
-        if self.daily["date"] != day:
-            self.daily = {"date": day, "net_usd": 0.0, "cycles": 0}
-
-    def save_state(self) -> None:
-        state = {
-            "saved_at": time.time(), "mode": self.cfg.mode, "paused": self.paused,
-            "consecutive_failures": self.consecutive_failures, "daily": self.daily, "totals": self.totals,
-            "positions": {s: sym.position.to_json() for s, sym in self.syms.items() if sym.position is not None},
-            "locks": {s: {"reason": sym.lock, "until": sym.lock_until} for s, sym in self.syms.items() if sym.lock},
-        }
-        try:
-            self.store.save_state(state)
-        except OSError as error:
-            log.error("状态落盘失败：%s", error)
-
-    # ================================================================ 开仓
-    async def _prepare(self, sym: Sym) -> bool:
-        pair = sym.pair
-        try:
-            await asyncio.gather(self.hl.prepare(pair, self.cfg.strategy.leverage),
-                                 self.lt.prepare(pair, self.cfg.strategy.leverage))
-        except BrokerError as error:
-            self.store.event("prepare_failed", symbol=pair.symbol, error=str(error))
-            log.warning("%s 设杠杆 / 保证金模式没成功，2 分钟后再试：%s", pair.symbol, error)
-            sym.cooldown_until = time.time() + 120
-            return False
-        sym.prepared = True
-        self.store.event("prepared", symbol=pair.symbol, leverage=self.cfg.strategy.leverage)
-        return True
-
-    async def _retry_leg(self, sym: Sym, venue: str, is_buy: bool, qty: Decimal, reduce_only: bool) -> Optional[LegResult]:
-        """按现在的盘口给某一家补发一张 IOC。盘口没了返回 None。"""
-        pair = sym.pair
-        book = self.hl_feed.book(pair.hl.coin) if venue == HL else self.lt_feed.book(pair.lt.market_id)
-        if book is None or book.top() is None:
-            return None
-        limit = self._limit(book, is_buy, float(qty), self.cfg.execution.ioc_slippage_bp)
-        if limit is None:
-            return None
-        return await self.brokers[venue].place_ioc(pair, is_buy, qty, limit, reduce_only)
-
-    async def _open(self, sym: Sym, plan: OpenPlan) -> None:
-        pair = sym.pair
-        symbol = pair.symbol
-        execution = self.cfg.execution
-        legs: List[LegResult] = []
-        stages: List[str] = []
-        try:
-            if self.cfg.live and execution.set_leverage and not sym.prepared:
-                # 第一次碰这个合约：先把杠杆设好。这一次的信号已经旧了，不下单，等下一次。
-                await self._prepare(sym)
-                return
-            fire_ms = (time.monotonic_ns() - plan.signal_ns) / 1e6
-            self.store.event("open_fire", symbol=symbol, direction=plan.direction, qty=str(plan.qty),
-                             signal=plan.view.view(), aligned=plan.aligned.view() if plan.aligned else None,
-                             normal_bp=plan.normal_bp, skew_ms=round(plan.skew_ms, 2), fire_ms=round(fire_ms, 2),
-                             hl_limit=str(plan.hl_limit), lt_limit=str(plan.lt_limit), hl_lag_p50=round(self.lag.p50))
-            first = await asyncio.gather(
-                self.hl.place_ioc(pair, plan.hl_buy, plan.qty, plan.hl_limit, False),
-                self.lt.place_ioc(pair, plan.lt_buy, plan.qty, plan.lt_limit, False))
-            legs.extend(first)
-            stages.extend(["open", "open"])
-            ref = plan.quote.ref
-            is_buy = {HL: plan.hl_buy, LT: plan.lt_buy}
-
-            # ---- 补齐缺的那条腿（只在交易所明确说「没成交 / 部分成交」时）----
-            tries = 0
-            while all(l.definitive for l in legs):
-                hl_f, _ = self._totals(legs, HL)
-                lt_f, _ = self._totals(legs, LT)
-                gap = hl_f - lt_f
-                if abs(float(gap)) * ref <= execution.dust_usd or tries >= execution.retry_missing_leg:
-                    break
-                lag_venue = LT if gap > 0 else HL
-                last = [l for l in legs if l.venue == lag_venue][-1]
-                need = venue_qty(pair, lag_venue, abs(gap))
-                if last.status not in (UNFILLED, PARTIAL) or not venue_min_ok(pair, lag_venue, need, ref):
-                    break
-                tries += 1
-                await asyncio.sleep(execution.retry_delay_sec)
-                again = await self._retry_leg(sym, lag_venue, is_buy[lag_venue], need, False)
-                if again is None:
-                    break
-                legs.append(again)
-                stages.append("retry")
-
-            hl_f, hl_px = self._totals(legs, HL)
-            lt_f, lt_px = self._totals(legs, LT)
-            leg_dicts = [self._leg_dict(pair, l, s) for l, s in zip(legs, stages)]
-            self.store.event("open_legs", symbol=symbol, legs=leg_dicts)
-
-            if not all(l.definitive for l in legs):
-                self.consecutive_failures += 1
-                await self._abnormal(sym, "开仓有一条腿结果不明", leg_dicts, plan.direction, wait=2.0,
-                                     expected=self._expected(legs))
-                return
-            if hl_f == 0 and lt_f == 0:
-                self.totals["misses"] += 1
-                reasons = "；".join(f"{VENUE_NAMES[l.venue]}：{l.status} {l.detail}" for l in legs[:2])
-                log.info("%s 两条腿都没成交，什么都没发生（%s）", symbol, reasons)
-                self.store.event("open_miss", symbol=symbol, reasons=reasons)
-                if any(l.status == "rejected" for l in legs):
-                    sym.cooldown_until = time.time() + 60     # 被拒（多半是保证金 / 参数）：别马上再试
-                return
-            gap = hl_f - lt_f
-            if abs(float(gap)) * ref > execution.dust_usd:
-                self.consecutive_failures += 1
-                if execution.on_single_leg == "unwind":
-                    await self._unwind(sym, plan, legs, stages)
-                else:
-                    await self._abnormal(sym, "开仓只成交了一条腿（或两腿数量对不上）", leg_dicts, plan.direction,
-                                         expected=self._expected(legs))
-                return
-            self.consecutive_failures = 0
-            self._adopt_open(sym, plan, legs, stages, hl_f, hl_px, lt_f, lt_px)
-        except Exception as error:  # noqa: BLE001
-            log.exception("%s 开仓流程出错", symbol)
-            self.consecutive_failures += 1
-            await self._abnormal(sym, f"开仓流程里程序出错（{type(error).__name__}）",
-                                 [self._leg_dict(pair, l, s) for l, s in zip(legs, stages)], plan.direction, wait=1.0)
-        finally:
-            sym.busy = False
-            sym.cooldown_until = max(sym.cooldown_until, time.time() + self.cfg.strategy.cooldown_sec)
-            if self.consecutive_failures >= self.cfg.strategy.max_consecutive_failures and not self.paused:
-                self.paused = f"连续 {self.consecutive_failures} 次开仓异常，已暂停开新仓（已有仓位照常管）"
-                self._alert("*", self.paused + "。查明原因后在面板点「恢复开仓」。")
-            self.save_state()
-
-    def _adopt_open(self, sym: Sym, plan: OpenPlan, legs: List[LegResult], stages: List[str],
-                    hl_f: Decimal, hl_px: float, lt_f: Decimal, lt_px: float) -> None:
-        pair = sym.pair
-        leg_dicts = [self._leg_dict(pair, l, s) for l, s in zip(legs, stages)]
-        open_fee = sum(float(d["fee"] or 0) for d in leg_dicts)
-        fill_bp = fill_entry_bp(plan.direction, hl_px, lt_px)
-        first_hl = next(l for l in legs if l.venue == HL)
-        first_lt = next(l for l in legs if l.venue == LT)
-        position = Position(
-            id=self._next_id(pair.symbol), symbol=pair.symbol, direction=plan.direction, qty_hl=hl_f, qty_lt=lt_f,
-            hl_px=hl_px, lt_px=lt_px, open_fee_usd=open_fee, opened_at=time.time(), mode=self.cfg.mode,
-            signal_entry_bp=plan.view.entry_bp, fill_entry_bp=fill_bp, normal_bp=plan.normal_bp,
-            net_normal_bp=plan.view.net_normal_bp, fee_estimated=any(d["est"] for d in leg_dicts),
-            extra={"legs": leg_dicts, "open_skew_ms": round(plan.skew_ms, 2),
-                   "open_hl_ms": round(first_hl.done_ms, 1), "open_lt_ms": round(first_lt.done_ms, 1),
-                   "open_qty_hl": str(hl_f), "open_qty_lt": str(lt_f),
-                   "open_notional": (hl_px * float(hl_f) + lt_px * float(lt_f)) / 2.0})
-        sym.position = position
-        self.totals["volume_entropy_usd"] += sum(l.notional for l in legs if l.venue == HL)
-        self.totals["volume_lighter_usd"] += sum(l.notional for l in legs if l.venue == LT)
-        log.info("开仓 %s %s 数量 %s：发现价差 %.2fbp → 实际成交价差 %.2fbp（损耗 %.2fbp）；Entropy %s@%.6g %.0fms，"
-                 "Lighter %s@%.6g %.0fms", pair.symbol, DIRECTION_TEXT[plan.direction], hl_f, plan.view.entry_bp,
-                 fill_bp, plan.view.entry_bp - fill_bp, "买" if plan.hl_buy else "卖", hl_px, first_hl.done_ms,
-                 "买" if plan.lt_buy else "卖", lt_px, first_lt.done_ms)
-        self.store.event("opened", symbol=pair.symbol, position=position.to_json())
-        if self.cfg.live and position.fee_estimated:
-            self._spawn(self._refine_open_fees(sym, position.id))
-
-    async def _refine_fees(self, legs: List[Dict[str, Any]]) -> None:
-        """把估算的 Entropy 手续费换成交易所实际扣的（查不到就保持估算）。"""
-        pending = [d for d in legs if d.get("est") and d["v"] == HL and Decimal(str(d.get("qty") or "0")) > 0]
-        if not pending:
-            return
-        probes = [LegResult(venue=HL, status=FILLED, is_buy=bool(d["buy"]), req_qty=Decimal(str(d["qty"])),
-                            filled_qty=Decimal(str(d["qty"])), avg_px=d.get("px"), order_id=str(d.get("oid") or ""),
-                            sent_wall_ms=int(d.get("sent_ms") or 0)) for d in pending]
-        try:
-            await asyncio.wait_for(self.hl.actual_fees(probes), timeout=12)
-        except (asyncio.TimeoutError, BrokerError, OSError):
-            return
-        for row, probe in zip(pending, probes):
-            if probe.fee_usd is not None:
-                row["fee"] = probe.fee_usd
-                row["est"] = False
-
-    async def _refine_open_fees(self, sym: Sym, position_id: str) -> None:
-        await asyncio.sleep(1.5)
-        position = sym.position
-        if position is None or position.id != position_id:
-            return
-        legs = position.extra.get("legs") or []
-        await self._refine_fees(legs)
-        if sym.position is position:
-            position.open_fee_usd = sum(float(d.get("fee") or 0) for d in legs)
-            position.fee_estimated = any(d.get("est") for d in legs)
-            self.save_state()
-
-    async def _unwind(self, sym: Sym, plan: OpenPlan, legs: List[LegResult], stages: List[str]) -> None:
-        """on_single_leg = unwind：把多出来的那部分只减仓平掉。"""
-        pair = sym.pair
-        execution = self.cfg.execution
-        ref = plan.quote.ref
-        is_open_buy = {HL: plan.hl_buy, LT: plan.lt_buy}
-        for _ in range(execution.retry_missing_leg + 1):
-            hl_f, _ = self._net_filled(legs, HL, is_open_buy[HL])
-            lt_f, _ = self._net_filled(legs, LT, is_open_buy[LT])
-            gap = hl_f - lt_f
-            if abs(float(gap)) * ref <= execution.dust_usd:
-                break
-            heavy = HL if gap > 0 else LT
-            qty = venue_qty(pair, heavy, abs(gap))
-            if qty <= 0:
-                break
-            back = await self._retry_leg(sym, heavy, not is_open_buy[heavy], qty, True)
-            if back is None:
-                break
-            legs.append(back)
-            stages.append("unwind")
-            if not back.definitive or back.status == "rejected":
-                break
-            await asyncio.sleep(execution.retry_delay_sec)
-        leg_dicts = [self._leg_dict(pair, l, s) for l, s in zip(legs, stages)]
-        self.store.event("unwind_legs", symbol=pair.symbol, legs=leg_dicts)
-        hl_f, hl_px = self._net_filled(legs, HL, is_open_buy[HL])
-        lt_f, lt_px = self._net_filled(legs, LT, is_open_buy[LT])
-        if not all(l.definitive for l in legs):
-            await self._abnormal(sym, "回滚单腿时结果不明", leg_dicts, plan.direction, wait=2.0,
-                                 expected=self._expected(legs))
-        elif hl_f == 0 and lt_f == 0:
-            self._record_cycle(sym, None, leg_dicts, "unwound_single_leg", plan=plan)
-            log.warning("%s 开仓只成交了一条腿，已把它平掉（回滚）", pair.symbol)
-        elif abs(float(hl_f - lt_f)) * ref <= execution.dust_usd and hl_f > 0 and lt_f > 0:
-            self._adopt_open(sym, plan, legs, stages, hl_f, hl_px, lt_f, lt_px)
-        else:
-            await self._abnormal(sym, "单腿没能回滚干净", leg_dicts, plan.direction, expected=self._expected(legs))
-
-    @staticmethod
-    def _net_filled(legs: List[LegResult], venue: str, open_is_buy: bool) -> Tuple[Decimal, float]:
-        """开仓方向上的净成交量（开仓腿 − 回滚腿）与开仓腿均价。"""
-        opened = Decimal(0)
-        value = 0.0
-        closed = Decimal(0)
-        for leg in legs:
-            if leg.venue != venue or leg.filled_qty <= 0 or not leg.avg_px:
-                continue
-            if leg.is_buy == open_is_buy:
-                opened += leg.filled_qty
-                value += float(leg.filled_qty) * leg.avg_px
-            else:
-                closed += leg.filled_qty
-        return opened - closed, (value / float(opened) if opened > 0 else 0.0)
-
-    # ================================================================ 平仓
-    async def _close(self, sym: Sym, plan: ClosePlan) -> None:
-        pair = sym.pair
-        symbol = pair.symbol
-        execution = self.cfg.execution
-        position = sym.position
-        legs: List[LegResult] = []
-        try:
-            if position is None:
-                return
-            fire_ms = (time.monotonic_ns() - plan.signal_ns) / 1e6 if plan.signal_ns else 0.0
-            self.store.event("close_fire", symbol=symbol, id=position.id, reason=plan.reason,
-                             mark=plan.mark.view() if plan.mark else None, skew_ms=round(plan.skew_ms, 2),
-                             fire_ms=round(fire_ms, 2), hl_limit=str(plan.hl_limit), lt_limit=str(plan.lt_limit))
-            hl_sign = Decimal(1) if position.direction == LONG_HL else Decimal(-1)
-            base = {HL: position.qty_hl * hl_sign, LT: position.qty_lt * -hl_sign}     # 平仓前两家的带符号仓位
-            first = await asyncio.gather(
-                self.hl.place_ioc(pair, plan.hl_buy, position.qty_hl, plan.hl_limit, True),
-                self.lt.place_ioc(pair, plan.lt_buy, position.qty_lt, plan.lt_limit, True))
-            legs.extend(first)
-            remaining = {HL: position.qty_hl - first[0].filled_qty, LT: position.qty_lt - first[1].filled_qty}
-            is_buy = {HL: plan.hl_buy, LT: plan.lt_buy}
-            for venue in (HL, LT):       # 没平完的那条腿按现在的盘口再发（只减仓，不会开反向仓）
-                tries = 0
-                while remaining[venue] > 0 and tries < execution.retry_missing_leg:
-                    last = [l for l in legs if l.venue == venue][-1]
-                    if last.status not in (UNFILLED, PARTIAL):
-                        break
-                    tries += 1
-                    await asyncio.sleep(execution.retry_delay_sec)
-                    again = await self._retry_leg(sym, venue, is_buy[venue], remaining[venue], True)
-                    if again is None:
-                        break
-                    legs.append(again)
-                    remaining[venue] -= again.filled_qty
-            close_dicts = [self._leg_dict(pair, l, "close") for l in legs]
-            self.store.event("close_legs", symbol=symbol, id=position.id, legs=close_dicts)
-            all_legs = position.extra.setdefault("legs", [])
-            all_legs.extend(close_dicts)
-            closed_hl, closed_lt = position.qty_hl - remaining[HL], position.qty_lt - remaining[LT]
-            self.totals["volume_entropy_usd"] += sum(l.notional for l in legs if l.venue == HL)
-            self.totals["volume_lighter_usd"] += sum(l.notional for l in legs if l.venue == LT)
-            position.extra["close_hl_ms"] = round(first[0].done_ms, 1)
-            position.extra["close_lt_ms"] = round(first[1].done_ms, 1)
-            position.extra["close_signal_net_bp"] = plan.mark.net_bp if plan.mark else None
-
-            if not all(l.definitive for l in legs):
-                position.qty_hl, position.qty_lt = max(remaining[HL], Decimal(0)), max(remaining[LT], Decimal(0))
-                await self._abnormal(sym, "平仓有一条腿结果不明", close_dicts, position.direction, wait=2.0,
-                                     closing=True, expected=self._expected(legs, base))
-                return
-            if remaining[HL] <= 0 and remaining[LT] <= 0:
-                if self.cfg.live:
-                    await self._refine_fees(all_legs)
-                self._record_cycle(sym, position, all_legs, plan.reason)
-                sym.position = None
-                return
-            # 没平干净
-            fraction = float(max(remaining[HL], remaining[LT])) / position.max_qty if position.max_qty > 0 else 0.0
-            position.qty_hl, position.qty_lt = max(remaining[HL], Decimal(0)), max(remaining[LT], Decimal(0))
-            position.open_fee_usd *= fraction
-            ref = (position.hl_px + position.lt_px) / 2.0
-            balanced = abs(float(position.qty_hl - position.qty_lt)) * ref <= execution.dust_usd
-            if balanced and position.qty_hl > 0 and position.qty_lt > 0:
-                log.warning("%s 平仓只平掉一部分（Entropy 平 %s、Lighter 平 %s），剩下的两腿还对冲着，下次信号继续平",
-                            symbol, closed_hl, closed_lt)
-                self.store.event("close_partial", symbol=symbol, id=position.id,
-                                 remaining={"hl": str(position.qty_hl), "lt": str(position.qty_lt)})
-            else:
-                await self._abnormal(sym, "平仓只平掉了一条腿", close_dicts, position.direction, closing=True,
-                                     expected=self._expected(legs, base))
-        except Exception as error:  # noqa: BLE001
-            log.exception("%s 平仓流程出错", symbol)
-            await self._abnormal(sym, f"平仓流程里程序出错（{type(error).__name__}）",
-                                 [self._leg_dict(pair, l, "close") for l in legs],
-                                 position.direction if position else "", wait=1.0, closing=True)
-        finally:
-            sym.busy = False
-            sym.cooldown_until = max(sym.cooldown_until, time.time() + self.cfg.strategy.cooldown_sec)
-            self.save_state()
-
-    def _record_cycle(self, sym: Sym, position: Optional[Position], legs: List[Dict[str, Any]], reason: str,
-                      plan: Optional[OpenPlan] = None) -> None:
-        """一个周期结束（两边都回到空仓）：按全部成交的现金流记一行。"""
-        pair = sym.pair
+    def _record_cycle(self, pair: Pair, lot: Position, reason: str) -> None:
+        """一单两边都平完了：按它全部成交的现金流记一行。"""
+        if lot in self.lots:
+            self.lots.remove(lot)
         now = time.time()
+        legs = lot.extra.get("legs") or []
         gross, fees, estimated, net = self._cashflow(legs)
         flat = net[HL] == 0 and net[LT] == 0
         net_usd = gross - fees
-        if position is not None:
-            notional = position.extra.get("open_notional") or position.notional
-            opened_at = position.opened_at
-        else:
-            opened = [d for d in legs if d["stage"] in ("open", "retry") and d.get("px")]
-            notional = sum(float(d["qty"]) * float(d["px"]) for d in opened) or 1.0
-            opened_at = now
-        net_bp = net_usd / notional * 1e4 if notional else 0.0
+        notional = float(lot.extra.get("open_notional") or 0.0) or 1.0
 
         def close_px(venue: str) -> Any:
-            rows = [d for d in legs if d["v"] == venue and d["stage"] in ("close", "unwind") and d.get("px")
+            rows = [d for d in legs if d["v"] == venue and d["stage"] == "close" and d.get("px")
                     and Decimal(str(d["qty"])) > 0]
             qty = sum(float(d["qty"]) for d in rows)
             return round(sum(float(d["qty"]) * float(d["px"]) for d in rows) / qty, 8) if qty else ""
 
-        signal_entry = position.signal_entry_bp if position else (plan.view.entry_bp if plan else 0.0)
-        fill_entry = position.fill_entry_bp if position else 0.0
-        extra = position.extra if position else {}
+        extra = lot.extra
         row = {
-            "id": position.id if position else self._next_id(pair.symbol), "mode": self.cfg.mode,
-            "symbol": pair.symbol, "direction": position.direction if position else (plan.direction if plan else ""),
-            "opened_at": beijing(opened_at), "closed_at": beijing(now), "hold_sec": round(now - opened_at, 1),
-            "qty_hl": extra.get("open_qty_hl", str(position.qty_hl) if position else ""),
-            "qty_lt": extra.get("open_qty_lt", str(position.qty_lt) if position else ""),
-            "notional_usd": round(notional, 4),
-            "signal_entry_bp": round(signal_entry, 3), "fill_entry_bp": round(fill_entry, 3) if position else "",
-            "open_slip_bp": round(signal_entry - fill_entry, 3) if position and not position.adopted else "",
-            "normal_bp": "" if not position or position.normal_bp is None else round(position.normal_bp, 3),
-            "net_normal_bp_at_open": "" if not position or position.net_normal_bp is None
-            else round(position.net_normal_bp, 3),
-            "hl_open_px": position.hl_px if position else "", "lt_open_px": position.lt_px if position else "",
-            "hl_close_px": close_px(HL), "lt_close_px": close_px(LT),
+            "id": lot.id, "mode": self.mode, "symbol": pair.symbol, "direction": lot.direction,
+            "opened_at": beijing(lot.opened_at), "closed_at": beijing(now), "hold_sec": round(now - lot.opened_at, 1),
+            "qty_hl": extra.get("open_qty_hl", ""), "qty_lt": extra.get("open_qty_lt", ""),
+            "notional_usd": round(notional, 4), "signal_entry_bp": round(lot.signal_entry_bp, 3),
+            "fill_entry_bp": round(lot.fill_entry_bp, 3),
+            "open_slip_bp": "" if lot.adopted else round(lot.signal_entry_bp - lot.fill_entry_bp, 3),
+            "normal_bp": "" if lot.normal_bp is None else round(lot.normal_bp, 3),
+            "net_normal_bp_at_open": "" if lot.net_normal_bp is None else round(lot.net_normal_bp, 3),
+            "hl_open_px": lot.hl_px, "lt_open_px": lot.lt_px, "hl_close_px": close_px(HL), "lt_close_px": close_px(LT),
             "signal_close_net_bp": "" if extra.get("close_signal_net_bp") is None
             else round(extra["close_signal_net_bp"], 3),
             "gross_usd": round(gross, 6), "fee_usd": round(fees, 6), "net_usd": round(net_usd, 6),
-            "net_bp": round(net_bp, 3), "fee_estimated": int(estimated), "close_reason": reason,
-            "open_skew_ms": extra.get("open_skew_ms", ""), "open_hl_ms": extra.get("open_hl_ms", ""),
-            "open_lt_ms": extra.get("open_lt_ms", ""), "close_hl_ms": extra.get("close_hl_ms", ""),
-            "close_lt_ms": extra.get("close_lt_ms", ""),
-            "note": ("" if flat else "现金流两边没归零，盈亏数不可信") + ("接管的仓位" if position and position.adopted else ""),
+            "net_bp": round(net_usd / notional * 1e4, 3), "fee_estimated": int(estimated), "close_reason": reason,
+            "open_skew_ms": extra.get("open_skew_ms", ""), "open_fire_ms": extra.get("open_fire_ms", ""),
+            "open_hl_ms": extra.get("open_hl_ms", ""), "open_lt_ms": extra.get("open_lt_ms", ""),
+            "close_hl_ms": extra.get("close_hl_ms", ""), "close_lt_ms": extra.get("close_lt_ms", ""),
+            "note": ("" if flat else "现金流两边没归零，盈亏数不可信") + ("接管的仓位，开仓价是交易所均价" if lot.adopted else ""),
         }
         try:
             self.store.trade(row)
         except OSError as error:
             log.error("写 trades.csv 失败：%s", error)
-        self.store.event("cycle", **row)
         self.recent.appendleft(row)
         if flat:
             self._roll_day(now)
@@ -943,387 +845,549 @@ class Engine:
             self.totals["gross_usd"] += gross
             self.totals["fee_usd"] += fees
             self.totals["wins"] += 1 if net_usd > 0 else 0
-        log.info("平仓 %s（%s）：持有 %.0f 秒，价差盈亏 %+.4f 美元，手续费 %.4f%s，净 %+.4f 美元（%+.2fbp）",
-                 pair.symbol, reason, now - opened_at, gross, fees, "（含估算）" if estimated else "", net_usd, net_bp)
+        log.info("平一单 %s（%s，还剩 %d 单）：持有 %.0f 秒，价差盈亏 %+.4f 美元，手续费 %.4f%s，净 %+.4f 美元（%+.2fbp）",
+                 pair.symbol, reason, len(self.lots), now - lot.opened_at, gross, fees,
+                 "（含估算）" if estimated else "", net_usd, net_usd / notional * 1e4)
+        if self.state == DRAINING and not self.lots:
+            self.state = self.desired = STOPPED
+            self._note("有序退出完成：仓位全部平掉了，已停止")
 
-    # ================================================================ 异常 / 对账
-    async def _read_positions(self) -> Tuple[Dict[str, VenuePosition], Dict[str, VenuePosition]]:
-        hl_pos, lt_pos = await asyncio.gather(self.hl.positions(), self.lt.positions())
-        return hl_pos, lt_pos
-
+    # ================================================================ 异常停机 / 重新核对
     @staticmethod
     def _describe(venue: str, position: Optional[VenuePosition]) -> str:
         if position is None or position.qty == 0:
             return f"{VENUE_NAMES[venue]} 空仓"
-        side = "多" if position.qty > 0 else "空"
-        return f"{VENUE_NAMES[venue]} {side} {abs(position.qty)} @{position.entry_px:.6g}"
+        return f"{VENUE_NAMES[venue]} {'多' if position.qty > 0 else '空'} {abs(position.qty)} @{position.entry_px:.6g}"
 
-    @staticmethod
-    def _expected(legs: List[LegResult], base: Optional[Dict[str, Decimal]] = None) -> Dict[str, Optional[Decimal]]:
-        """按这一批腿的成交，两家现在各自应该有多少仓位（带符号）。哪一家有结果不明的腿，哪一家就是 None。"""
-        out: Dict[str, Optional[Decimal]] = {}
-        for venue in (HL, LT):
-            mine = [l for l in legs if l.venue == venue]
-            if any(not l.definitive for l in mine):
-                out[venue] = None
-                continue
-            total = (base or {}).get(venue, Decimal(0))
-            for leg in mine:
-                total += leg.filled_qty if leg.is_buy else -leg.filled_qty
-            out[venue] = total
-        return out
+    async def _read_positions(self) -> Tuple[Dict[str, VenuePosition], Dict[str, VenuePosition]]:
+        hl_pos, lt_pos = await asyncio.gather(self.hl.positions(), self.lt.positions())
+        return hl_pos, lt_pos
 
-    async def _abnormal(self, sym: Sym, why: str, legs: List[Dict[str, Any]], direction: str,
-                        wait: float = 0.5, closing: bool = False,
-                        expected: Optional[Dict[str, Optional[Decimal]]] = None) -> None:
-        """单腿 / 结果不明：先锁住这个合约，读两家的真实持仓，能确定的就自己判定，确定不了就报出来等人处理。
+    def _set_real(self, hl_pos: Dict[str, VenuePosition], lt_pos: Dict[str, VenuePosition]) -> None:
+        symbol = self.s.symbol
+        a, b = hl_pos.get(symbol), lt_pos.get(symbol)
+        others = sorted((set(hl_pos) | set(lt_pos)) - {symbol})
+        self.real = {
+            "ts": time.time(), "at": beijing(time.time()), "symbol": symbol,
+            "hl": str(a.qty) if a else "0", "lt": str(b.qty) if b else "0",
+            "hl_px": a.entry_px if a else None, "lt_px": b.entry_px if b else None,
+            "text": f"{self._describe(HL, a)}；{self._describe(LT, b)}",
+            "others": [{"symbol": o, "text": f"{self._describe(HL, hl_pos.get(o))}；{self._describe(LT, lt_pos.get(o))}"}
+                       for o in others],
+        }
 
-        expected = 按成交记录两家各自应有的仓位（None = 那一家有结果不明的腿，或程序出错不知道）。
-        读回的持仓只有在「和确定的成交记录对得上」并且「隔 1.5 秒读两次一样」时才用来解锁 / 接管：
-        交易所的持仓读数会滞后，拿一份滞后的「空仓」读数去解锁，就会把一条真实的单腿当成没事。
-        """
-        self.totals["abnormal"] += 1
-        symbol = sym.pair.symbol
-        hold = self.cfg.execution.lock_after_single_leg_sec
-        sym.lock = why
-        sym.lock_until = time.time() + hold if hold > 0 else 0.0
-        fills = "；".join(
-            f"{VENUE_NAMES[d['v']]} {'买' if d['buy'] else '卖'} {d['qty']}"
-            f"{'@%.6g' % d['px'] if d.get('px') else ''}（{d['status']}{'：' + d['detail'] if d.get('detail') else ''}）"
-            for d in legs) or "没有成交记录"
-        outcome = "error"
+    async def _halt(self, reason: str, pair: Pair, dicts: List[Dict[str, Any]]) -> None:
+        """异常：整个脚本停下（不开、不平、不补、不反向），读出两家真实持仓报出来，等人处理后点「重新核对」。"""
+        self.state = HALTED
+        self.desired = STOPPED
+        self.halt_reason = reason
+        self.totals["halts"] += 1
+        real = "真实持仓没读到"
         try:
-            await asyncio.sleep(wait * self.settle_scale)
-            first = await self._read_positions()
-            await asyncio.sleep(1.5 * self.settle_scale)
-            second = await self._read_positions()
-            same = all(
-                (a.get(symbol).qty if a.get(symbol) else Decimal(0)) == (b.get(symbol).qty if b.get(symbol) else Decimal(0))
-                for a, b in zip(first, second))
-            if same:
-                outcome = await self._reconcile(sym, announce=False, known=second, expected=expected or {})
-            else:
-                outcome = "stale"
-                sym.last["real"] = (f"{self._describe(HL, second[0].get(symbol))}；{self._describe(LT, second[1].get(symbol))}"
-                                    "（1.5 秒内两次读数不一样，还在变）")
+            await asyncio.sleep(1.0 * self.settle_scale)
+            self._set_real(*await self._read_positions())
+            real = self.real["text"]
         except Exception as error:  # noqa: BLE001
-            sym.last["real"] = f"读取失败：{type(error).__name__}: {error}"[:200]
-        real = sym.last.get("real", "真实持仓没读到")
-        if outcome == "flat":
-            if closing and sym.position is not None:
-                self._record_cycle(sym, sym.position, sym.position.extra.get("legs") or [], "closed_after_unknown")
-                sym.position = None
-            self._alert(symbol, f"{why}。各腿：{fills}。读回两家真实持仓：都是空仓，没有留下敞口，已解锁。", legs=legs)
-        elif outcome == "hedged":
-            self._alert(symbol, f"{why}。各腿：{fills}。读回两家真实持仓：{real}，是对冲好的，按这笔接管，已解锁。", legs=legs)
-        else:
-            if not sym.lock:
-                sym.lock = why
-            unlock = f"{hold / 60:.0f} 分钟后自动再核对一次" if hold > 0 else "不会自动解锁"
-            self._alert(symbol,
-                        f"{why}。各腿：{fills}。两家真实持仓：{real}。已锁住 {symbol}（不再自动开 / 平），其它合约照常。"
-                        f"请到交易所手动处理成「两边都空仓」或「两边对冲」，然后在面板点「解锁」（{unlock}）。", legs=legs)
+            real = f"读取失败（{type(error).__name__}）"
+        self.halt_reason = f"{reason}。停机时读到的两家真实持仓：{real}"
+        text = (f"【异常停机】{reason}。各腿：{self._fills_text(dicts)}。两家真实持仓：{real}。"
+                f"脚本已经自己停下（不再开仓也不再平仓）。请到交易所把 {pair.symbol} 两边处理成数量相等、方向相反"
+                "（或都空仓），再回面板点「重新核对」。")
+        self._note(text, "error")
+        self.store.event("halt", symbol=pair.symbol, reason=reason, real=real, legs=dicts)
+        self.save_state()
 
-    async def _reconcile(self, sym: Sym, announce: bool = True,
-                         known: Optional[Tuple[Dict[str, VenuePosition], Dict[str, VenuePosition]]] = None,
-                         expected: Optional[Dict[str, Optional[Decimal]]] = None) -> str:
-        """拿两家真实持仓核对这个合约：
-        'flat' 都空 / 'hedged' 对冲 / 'mismatch' 对不上 / 'stale' 读数和确定的成交记录矛盾 / 'error' 读不到。
+    def _rebuild_lots(self, pair: Pair, direction: str, qty_hl: Decimal, qty_lt: Decimal, hl_px: float,
+                      lt_px: float) -> List[Position]:
+        """按交易所上的真实持仓重新记账：切成若干单，开仓价用交易所给的持仓均价。"""
+        ref = (hl_px + lt_px) / 2.0 if hl_px and lt_px else (hl_px or lt_px)
+        unit = pair.common_qty(self.s.order_usd, ref) if ref else None
+        count = 1
+        if unit is not None and unit > 0:
+            count = max(1, int((max(qty_hl, qty_lt) / unit).to_integral_value(rounding=ROUND_HALF_UP)))
+        lots: List[Position] = []
+        left_hl, left_lt = qty_hl, qty_lt
+        now = time.time()
+        for index in range(count):
+            last = index == count - 1
+            part_hl = left_hl if last or unit is None else min(unit, left_hl)
+            part_lt = left_lt if last or unit is None else min(unit, left_lt)
+            left_hl -= part_hl
+            left_lt -= part_lt
+            if part_hl <= 0 or part_lt <= 0:
+                continue
+            fee_hl = float(pair.fee_hl) * float(part_hl) * hl_px
+            fee_lt = float(pair.fee_lt) * float(part_lt) * lt_px
+            legs = [{"v": HL, "buy": direction == LONG_HL, "qty": str(part_hl), "req": str(part_hl), "px": hl_px,
+                     "fee": fee_hl, "est": True, "stage": "open", "status": "adopted", "oid": "", "sent_ms": 0},
+                    {"v": LT, "buy": direction == LONG_LT, "qty": str(part_lt), "req": str(part_lt), "px": lt_px,
+                     "fee": fee_lt, "est": True, "stage": "open", "status": "adopted", "oid": "", "sent_ms": 0}]
+            entry = fill_entry_bp(direction, hl_px, lt_px)
+            lots.append(Position(
+                id=self._next_id(pair.symbol), symbol=pair.symbol, direction=direction, qty_hl=part_hl,
+                qty_lt=part_lt, hl_px=hl_px, lt_px=lt_px, open_fee_usd=fee_hl + fee_lt, opened_at=now, mode=self.mode,
+                signal_entry_bp=entry, fill_entry_bp=entry, adopted=True,
+                extra={"legs": legs, "open_qty_hl": str(part_hl), "open_qty_lt": str(part_lt),
+                       "open_notional": (hl_px * float(part_hl) + lt_px * float(part_lt)) / 2.0}))
+        return lots
 
-        flat、hedged 会解锁（hedged 时台账对不上就按实仓接管）；其余保持锁住。
-        """
+    async def recheck(self) -> str:
+        """读两家真实持仓：都空 / 对冲 → 按真实持仓重新记账、解除异常停机；对不上 → 保持停机并说明。"""
+        if self.busy:
+            return "有单子在途，等几秒再点"
+        if self.state not in (STOPPED, HALTED):
+            return "正在运行，持仓一直在变，没法核对。先点「停止」，再点「重新核对」"
+        sym = self.active
+        if sym is None:
+            return "还没选币种"
         pair = sym.pair
         symbol = pair.symbol
         try:
-            hl_pos, lt_pos = known if known is not None else await self._read_positions()
-        except (BrokerError, OSError, asyncio.TimeoutError) as error:
-            sym.last["real"] = f"读取失败：{error}"
-            if not sym.lock:
-                sym.lock = "读不到真实持仓"
-            return "error"
+            first = await self._read_positions()
+            await asyncio.sleep(1.0 * self.settle_scale)
+            second = await self._read_positions()
         except Exception as error:  # noqa: BLE001
-            sym.last["real"] = f"读取失败：{type(error).__name__}"
-            if not sym.lock:
-                sym.lock = "读不到真实持仓"
-            return "error"
-        a, b = hl_pos.get(symbol), lt_pos.get(symbol)
-        sym.last["real"] = f"{self._describe(HL, a)}；{self._describe(LT, b)}"
-        qa = a.qty if a else Decimal(0)
-        qb = b.qty if b else Decimal(0)
-        for venue, real_qty in ((HL, qa), (LT, qb)):
-            want = (expected or {}).get(venue)
-            if want is not None and want != real_qty:
-                sym.last["real"] += f"（{VENUE_NAMES[venue]} 按成交记录应为 {want}，读数对不上，可能滞后）"
-                if not sym.lock:
-                    sym.lock = "持仓读数和成交记录对不上"
-                return "stale"
+            return f"读不到两家的真实持仓（{type(error).__name__}：{str(error)[:120]}），稍后再点"
+        self._set_real(*second)
+        quantities = [[(p.get(symbol).qty if p.get(symbol) else Decimal(0)) for p in read] for read in (first, second)]
+        text = self.real["text"]
+        if quantities[0] != quantities[1]:
+            return f"两家持仓还在变（隔 1 秒两次读数不一样）：{text}。等几秒再点一次。"
+        qa, qb = quantities[1]
+        a, b = second[0].get(symbol), second[1].get(symbol)
         if qa == 0 and qb == 0:
-            if sym.position is not None and announce:
-                log.warning("%s 台账里有仓位，但两家都是空仓：按已平处理（盈亏未知，不计入统计）", symbol)
-                self.store.event("dropped", symbol=symbol, position=sym.position.to_json())
-                sym.position = None
-            sym.lock, sym.lock_until = "", 0.0
-            return "flat"
-        ref = (a.entry_px if a and a.entry_px else 0.0) or (b.entry_px if b and b.entry_px else 0.0)
+            dropped = len(self.lots)
+            self.lots = []
+            self._clear_halt()
+            self.store.event("recheck", symbol=symbol, result="flat", dropped=dropped)
+            return "核对通过：两边都是空仓。" + (f"原来记的 {dropped} 单已清掉。" if dropped else "") + "可以点「启动」了。"
+        ref = (a.entry_px if a and a.entry_px else 0.0) or (b.entry_px if b and b.entry_px else 0.0) \
+            or self._ref_price(sym)
         opposite = (qa > 0 > qb) or (qa < 0 < qb)
-        if opposite and abs(float(abs(qa) - abs(qb))) * ref <= self.cfg.execution.dust_usd:
+        if opposite and abs(float(abs(qa) - abs(qb))) * ref <= self.s.dust_usd:
+            assert a is not None and b is not None
             direction = LONG_HL if qa > 0 else LONG_LT
-            current = sym.position
-            if current is None or current.direction != direction or current.qty_hl != abs(qa) or \
-                    current.qty_lt != abs(qb):
-                assert a is not None and b is not None
-                fee = float(pair.fee_hl) * float(abs(qa)) * a.entry_px + float(pair.fee_lt) * float(abs(qb)) * b.entry_px
-                legs = [{"v": HL, "buy": qa > 0, "qty": str(abs(qa)), "px": a.entry_px,
-                         "fee": float(pair.fee_hl) * float(abs(qa)) * a.entry_px, "est": True, "stage": "open",
-                         "status": "adopted", "oid": "", "sent_ms": 0},
-                        {"v": LT, "buy": qb > 0, "qty": str(abs(qb)), "px": b.entry_px,
-                         "fee": float(pair.fee_lt) * float(abs(qb)) * b.entry_px, "est": True, "stage": "open",
-                         "status": "adopted", "oid": "", "sent_ms": 0}]
-                sym.position = Position(
-                    id=self._next_id(symbol), symbol=symbol, direction=direction, qty_hl=abs(qa), qty_lt=abs(qb),
-                    hl_px=a.entry_px, lt_px=b.entry_px, open_fee_usd=fee,
-                    opened_at=current.opened_at if current else time.time(), mode=self.cfg.mode,
-                    fill_entry_bp=fill_entry_bp(direction, a.entry_px, b.entry_px), adopted=True,
-                    extra={"legs": legs})
-                log.warning("%s 按交易所实仓接管：%s", symbol, sym.last["real"])
-                self.store.event("adopted", symbol=symbol, position=sym.position.to_json())
-            sym.lock, sym.lock_until = "", 0.0
-            return "hedged"
-        if not sym.lock:
-            sym.lock = "两边持仓不对冲"
-        return "mismatch"
+            same = bool(self.lots) and self.lots[0].direction == direction \
+                and self._lots_total(HL)[0] == qa and self._lots_total(LT)[0] == qb
+            if not same:
+                self.lots = self._rebuild_lots(pair, direction, abs(qa), abs(qb), a.entry_px or ref, b.entry_px or ref)
+            self._clear_halt()
+            self.store.event("recheck", symbol=symbol, result="hedged", lots=len(self.lots), rebuilt=not same)
+            return (f"核对通过：{text}，两边对冲，按 {len(self.lots)} 单记账"
+                    + ("" if same else "（按真实持仓重新记的，开仓价用交易所的持仓均价）") + "。可以点「启动」了。")
+        self.state = HALTED
+        self.desired = STOPPED
+        if not self.halt_reason:
+            self.halt_reason = "两边持仓不对冲"
+        self.save_state()
+        return (f"还没对上：{text}。请到交易所把 {symbol} 两边处理成数量相等、方向相反（或都空仓），再点一次「重新核对」。")
 
-    async def startup_reconcile(self) -> None:
-        """启动：读回上次的状态；实盘以交易所真实持仓为准。"""
-        state = self.store.load_state()
-        same_mode = state.get("mode") == self.cfg.mode
-        self._roll_day(time.time())
-        if same_mode:
-            saved_daily = state.get("daily") or {}
-            if saved_daily.get("date") == self.daily["date"]:
-                self.daily.update({"net_usd": float(saved_daily.get("net_usd") or 0),
-                                   "cycles": int(saved_daily.get("cycles") or 0)})
-            for key, value in (state.get("totals") or {}).items():
-                if key in self.totals and isinstance(value, (int, float)):
-                    self.totals[key] = value
-            self.paused = str(state.get("paused") or "")
-            for symbol, raw in (state.get("positions") or {}).items():
-                sym = self.syms.get(symbol)
-                if sym is None:
-                    log.warning("上次的状态里有 %s 的仓位，但它现在不在配对里：不管它，请自己核对", symbol)
-                    continue
-                try:
-                    sym.position = Position.from_json(raw)
-                except (KeyError, ValueError, ArithmeticError) as error:
-                    log.error("状态文件里 %s 的仓位读不懂（%s）", symbol, error)
-            for symbol, raw in (state.get("locks") or {}).items():
-                if symbol in self.syms:
-                    self.syms[symbol].lock = str((raw or {}).get("reason") or "上次留下的锁")
-                    self.syms[symbol].lock_until = float((raw or {}).get("until") or 0)
-        elif state:
-            log.warning("上次是 %s 模式、这次是 %s 模式：不沿用上次的仓位记录", state.get("mode"), self.cfg.mode)
-
-        if not self.cfg.live:
-            for symbol, sym in self.syms.items():     # 纸面：把没平的纸面仓位放回模拟券商
-                position = sym.position
-                if position is None:
-                    continue
-                sign = Decimal(1) if position.direction == LONG_HL else Decimal(-1)
-                for broker, qty, px in ((self.hl, position.qty_hl * sign, position.hl_px),
-                                        (self.lt, position.qty_lt * -sign, position.lt_px)):
-                    seed = getattr(broker, "seed", None)
-                    if seed:
-                        seed(symbol, qty, px)
-            return
-        known = await self._read_positions()     # 读不到就直接抛：实盘不知道真实持仓不能启动
-        for symbol, sym in self.syms.items():
-            outcome = await self._reconcile(sym, known=known)
-            if outcome == "mismatch":
-                self._alert(symbol, f"启动核对：两家持仓不对冲（{sym.last.get('real')}）。已锁住 {symbol}，"
-                                    "请手动处理后在面板点「解锁」。")
-            elif outcome == "hedged":
-                log.info("%s 启动核对：持仓对冲，继续管（%s）", symbol, sym.last.get("real"))
+    def _clear_halt(self) -> None:
+        self.halt_reason = ""
+        self.state = self.desired = STOPPED
+        self.rejects = 0
         self.save_state()
 
+    # ================================================================ 面板上的按钮
+    def set_symbol(self, symbol: str) -> str:
+        """换币种。成功返回空串。"""
+        if symbol == self.s.symbol:
+            return ""
+        if symbol and symbol not in self.syms:
+            return "两家没有这个同名合约"
+        if self.lots:
+            return "手里还有仓位，不能换币种（先平掉）"
+        if self.state != STOPPED or self.busy:
+            return "先停止，再换币种"
+        self.s.symbol = symbol
+        for sym in self.syms.values():
+            sym.tape.clear()
+        self.calib.clear()
+        self.counters = self._zero_counters()
+        self.real = {}
+        self.block_note = ""
+        return ""
+
+    async def start(self, target: str = RUNNING) -> str:
+        if self.state == HALTED:
+            return "异常停机中：先到交易所处理好两边的仓位，再点「重新核对」"
+        if self.busy:
+            return "有单子在途，等几秒再点"
+        sym = self.active
+        if sym is None:
+            return "先选一个币种"
+        pair = sym.pair
+        if self.live and not self.connected:
+            return "实盘还没连上：先在「账户」里保存并验证凭证"
+        ref = self._ref_price(sym)
+        if target == RUNNING and ref and self.s.order_usd < pair.min_order_usd(ref):
+            return f"单笔金额太小：{pair.symbol} 两边都下得出去至少要 {pair.min_order_usd(ref):.0f} 美元"
+        if target == DRAINING and not self.lots:
+            self.state = self.desired = STOPPED
+            return "手里没有仓位，不用退出"
+        if self.live:
+            results = await asyncio.gather(self.hl.prepare(pair, self.s.leverage),
+                                           self.lt.prepare(pair, self.s.leverage), return_exceptions=True)
+            errors = [str(r) for r in results if isinstance(r, BaseException)]
+            if errors and not self.lots:
+                return "没有启动：设置杠杆 / 保证金模式没成功（" + "；".join(errors)[:300] + "）"
+            if errors:
+                log.warning("设置杠杆没成功（已有仓位，继续）：%s", errors)
+            message = await self.recheck()
+            if self.state == HALTED:
+                return message
+            try:
+                await self.refresh_account()
+            except Exception:  # noqa: BLE001
+                pass
+            if target == DRAINING and not self.lots:
+                return "核对后两边都是空仓，不用退出"
+        self.state = self.desired = target
+        self.rejects = 0
+        self.store.event("start", symbol=pair.symbol, target=target, mode=self.mode, settings=self.s.to_dict())
+        self.save_state()
+        if target == DRAINING:
+            return f"开始有序退出：不再开仓，{len(self.lots)} 单按利润门槛一单一单平，平完自动停"
+        waiting = sym.basis.count < self.s.baseline_samples
+        return "已启动" + (f"：先采集基准样本（{sym.basis.count}/{self.s.baseline_samples}），够了自动开始下单"
+                           if waiting else "")
+
+    def stop_trading(self) -> str:
+        if self.state == HALTED:
+            return "已经是异常停机状态"
+        self.state = self.desired = STOPPED
+        self.save_state()
+        return f"已停止：不再开仓也不再平仓。手里的 {len(self.lots)} 单留着（两边对冲着）" if self.lots else "已停止"
+
+    async def drain(self) -> str:
+        if self.state == HALTED:
+            return "异常停机中：先处理并点「重新核对」"
+        if not self.lots:
+            self.state = self.desired = STOPPED
+            self.save_state()
+            return "手里没有仓位，已停止"
+        if self.state == RUNNING:
+            self.state = self.desired = DRAINING
+            self.save_state()
+            return f"开始有序退出：不再开仓，{len(self.lots)} 单按利润门槛一单一单平，平完自动停"
+        return await self.start(DRAINING)
+
+    def flatten(self) -> str:
+        if self.state == HALTED:
+            return "异常停机中：先处理并点「重新核对」"
+        if not self.lots:
+            return "手里没有仓位"
+        if self.state == FLATTENING:
+            return "已经在全部平仓了"
+        self.state = FLATTENING
+        self.desired = STOPPED
+        self.save_state()
+        job = asyncio.ensure_future(self._flatten_loop())
+        self._jobs.add(job)
+        job.add_done_callback(self._jobs.discard)
+        return f"开始全部平仓：{len(self.lots)} 单按现在的盘口一单一单平（不看利润）"
+
+    async def _flatten_loop(self) -> None:
+        waits = 0
+        while self.lots and self.state == FLATTENING and not self._stop.is_set():
+            if self.busy:
+                await asyncio.sleep(0.05)
+                continue
+            sym = self.syms.get(self.lots[-1].symbol)
+            plan = None
+            if sym is not None:
+                hl_book, lt_book = self._books(sym)
+                if hl_book is not None and lt_book is not None and hl_book.top() and lt_book.top():
+                    plan = self._close_plan(self.lots[-1], hl_book, lt_book, "flatten", 0.0, time.monotonic_ns(), None)
+                    if plan is not None:
+                        self.block_note = self._preflight(plan, hl_book, lt_book)
+                        if self.block_note:
+                            plan = None
+            if plan is None:
+                waits += 1
+                if waits > 600:                 # 约 3 分钟都发不出去（Lighter 限频额度用完时要等额度回来，最多 1 分钟）
+                    self.state = STOPPED
+                    self._note(f"全部平仓没做完，已停止（{self.block_note or '盘口一直不可用 / 深度不够'}）。"
+                               "剩下的仓位两边还对冲着。", "error")
+                    break
+                await asyncio.sleep(0.3 * max(self.settle_scale, 0.01))
+                continue
+            waits = 0
+            await self._execute(plan)
+            await asyncio.sleep(0.3 * self.settle_scale)
+        if self.state == FLATTENING:
+            self.state = STOPPED
+            self._note("全部平仓完成，已停止" if not self.lots else "全部平仓中止，已停止")
+        self.save_state()
+
+    # ================================================================ 账户读数（只在后台慢慢读，不在下单路径上）
+    @staticmethod
+    def _norm_balance(venue: str, raw: Dict[str, Any]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"available": None, "shown": None, "equity": None, "note": raw.get("note", "")}
+        if venue == HL:
+            out["mode"] = raw.get("account_mode")
+            if "usdc_available" in raw:
+                out["available"] = out["shown"] = float(raw["usdc_available"])
+                out["equity"] = float(raw.get("usdc_total") or 0)
+            else:
+                dexes = [v for k, v in raw.items() if k.startswith("dex_") and isinstance(v, dict)]
+                if dexes:
+                    out["equity"] = sum(float(d.get("account_value") or 0) for d in dexes)
+                    out["shown"] = min(float(d.get("withdrawable") or 0) for d in dexes)
+                    if raw.get("account_mode") == "disabled":      # 标准账户：每个 dex 的保证金分开，算得准才拦
+                        out["available"] = out["shown"]
+        else:
+            if "available_balance" in raw:
+                out["available"] = out["shown"] = float(raw["available_balance"])
+            out["equity"] = float(raw.get("total_asset_value") or raw.get("collateral") or 0)
+            out["taker_fee_tick"] = raw.get("taker_fee_tick")
+        return out
+
+    async def refresh_account(self) -> None:
+        positions = await self._read_positions()           # 先读持仓；Lighter 的余额和持仓是同一个请求，接着读就不用再发
+        hl_balance, lt_balance = await asyncio.gather(self.hl.balance(), self.lt.balance())
+        if hl_balance.get("paper"):
+            self.balances = {"at": beijing(time.time()), "paper": True}
+        else:
+            self.balances = {"at": beijing(time.time()), "entropy": self._norm_balance(HL, hl_balance),
+                             "lighter": self._norm_balance(LT, lt_balance)}
+        self._set_real(*positions)
+
+    async def _check_consistency(self, fired_before: int) -> None:
+        """实盘：交易所上的真实持仓和脚本记的对不上（被强平 / 自动减仓 / 手动动过）。
+
+        刚成交的仓位在接口上会滞后一会儿，所以只在「读数前后 5 秒都没下过单」时才比；
+        对不上就隔 2 秒再读一次，两次读数一样、还是对不上，才停机。
+        """
+        if not self.live or self.state not in (RUNNING, DRAINING) or not self.real:
+            return
+        sym = self.active
+        if sym is None:
+            return
+
+        def quiet() -> bool:
+            return (not self.busy and self.counters["fired"] == fired_before
+                    and time.time() - self._last_trade_at >= 5 and self.state in (RUNNING, DRAINING))
+
+        def differs() -> bool:
+            return Decimal(self.real["hl"]) != self._lots_total(HL)[0] or \
+                Decimal(self.real["lt"]) != self._lots_total(LT)[0]
+
+        if not quiet() or not differs():
+            return
+        first = (self.real["hl"], self.real["lt"])
+        await asyncio.sleep(2.0 * self.settle_scale)
+        try:
+            self._set_real(*await self._read_positions())
+        except Exception:  # noqa: BLE001 —— 读不到就下次再说
+            return
+        if not quiet() or not differs() or (self.real["hl"], self.real["lt"]) != first:
+            return
+        await self._halt(f"交易所上的真实持仓和脚本记的对不上（脚本记的：Entropy {self._lots_total(HL)[0]}、"
+                         f"Lighter {self._lots_total(LT)[0]}）。可能被强平 / 自动减仓，或者手动动过仓位", sym.pair, [])
+
     # ================================================================ 后台任务
+    def _maybe_sample(self, sym: Sym, hl_book: LocalBook, lt_book: LocalBook, quote, normal_bp: Optional[float],
+                      fees_bp: float, skew_ms: float, now: float) -> None:
+        if now - sym.last_sample_at < 5.0:
+            return
+        sym.last_sample_at = now
+        sizes = hl_book.top_sizes() or (None, None)
+
+        def r(value: Optional[float], digits: int = 3) -> Any:
+            return "" if value is None else round(value, digits)
+
+        row: Dict[str, Any] = {
+            "ts_ms": int(now * 1000), "symbol": sym.pair.symbol, "skew_ms": round(skew_ms, 2),
+            "hl_bid": hl_book.best_bid(), "hl_ask": hl_book.best_ask(), "lt_bid": lt_book.best_bid(),
+            "lt_ask": lt_book.best_ask(), "hl_bid_sz": sizes[0], "hl_ask_sz": sizes[1],
+            "basis_bp": r(mid_basis_bp(hl_book, lt_book)), "fees_bp": r(fees_bp), "normal_bp": r(normal_bp),
+            "hl_lag_ms": r(hl_book.lag_ms, 0), "lt_lag_ms": r(lt_book.lag_ms, 0),
+        }
+        if quote is not None:
+            e_lt, e_hl = quote.entry_bp(LONG_LT), quote.entry_bp(LONG_HL)
+            row.update({"qty": quote.qty, "entry_long_lt_bp": r(e_lt), "entry_long_hl_bp": r(e_hl),
+                        "exit_cross_bp": r(quote.exit_cross_bp(LONG_LT))})
+            if normal_bp is not None:
+                row["net_normal_long_lt_bp"] = r(e_lt - quote.exit_cross_bp(LONG_LT) - fees_bp - normal_bp)
+                row["net_normal_long_hl_bp"] = r(e_hl - quote.exit_cross_bp(LONG_HL) - fees_bp + normal_bp)
+        try:
+            self.store.sample(row, now)
+        except OSError as error:
+            log.warning("写样本失败：%s", error)
+
+    def _feeds_fresh(self) -> bool:
+        now_ns = time.monotonic_ns()
+        return all(feed.stats.last_msg_ns and (now_ns - feed.stats.last_msg_ns) / 1e9 <= 6.0
+                   for feed in (self.hl_feed, self.lt_feed))
+
+    def sample_basis(self) -> None:
+        """给每个币采一个中间价基差样本（行情不新鲜时不采）。"""
+        if not self._feeds_fresh():
+            return
+        for sym in self.syms.values():
+            sym.basis.resize(self.s.baseline_samples)
+            hl_book, lt_book = self._books(sym)
+            if hl_book is None or lt_book is None:
+                continue
+            basis = mid_basis_bp(hl_book, lt_book)
+            if basis is not None:
+                sym.basis.add(basis)
+
     async def _baseline_loop(self) -> None:
-        last_save = time.time()
         while not self._stop.is_set():
-            await asyncio.sleep(self.baseline.sample_sec)
-            now = time.time()
-            for symbol, sym in self.syms.items():
-                hl_book = self.hl_feed.book(sym.pair.hl.coin)
-                lt_book = self.lt_feed.book(sym.pair.lt.market_id)
-                if hl_book is None or lt_book is None:
-                    continue
-                basis = mid_basis_bp(hl_book, lt_book)
-                if basis is not None:
-                    self.baseline.add(symbol, now, basis)
-            if now - last_save >= 60:
-                last_save = now
-                try:
-                    self.baseline.save(self.store.baseline_path)
-                except OSError as error:
-                    log.warning("正常基差落盘失败：%s", error)
+            await asyncio.sleep(self.s.baseline_interval_ms / 1000.0)
+            self.sample_basis()
 
     async def _housekeeping(self) -> None:
-        last_balance = 0.0
-        last_log = time.time()
+        last_account = 0.0
+        last_log = time.monotonic()
         while not self._stop.is_set():
             await asyncio.sleep(1.0)
-            now = time.time()
-            self._roll_day(now)
+            self._roll_day(time.time())
             self.store.flush()
-            for sym in self.syms.values():        # 到期的锁：再读一次真实持仓，处理好了就解锁
-                if sym.lock and sym.lock_until and now >= sym.lock_until and not sym.busy:
-                    sym.lock_until = now + max(60.0, self.cfg.execution.lock_after_single_leg_sec)
-                    outcome = await self._reconcile(sym)
-                    if outcome in ("flat", "hedged"):
-                        log.info("%s 到期复核：%s，已解锁（%s）", sym.pair.symbol, outcome, sym.last.get("real"))
-                        self.save_state()
-            if now - last_balance >= 120:
-                last_balance = now
+            mono = time.monotonic()
+            every = 20.0 if self.state in (RUNNING, DRAINING, FLATTENING) else 30.0
+            spare = self.lt.headroom()              # Lighter 限频紧：额度留给下单，不够就先不读账户
+            if mono - last_account >= every and not self.busy and (not self.live or self.connected) \
+                    and (spare is None or spare >= 25):
+                last_account = mono
+                fired = self.counters["fired"]
                 try:
-                    hl_balance, lt_balance = await asyncio.gather(self.hl.balance(), self.lt.balance())
-                    self.balances = {"at": beijing(now), "entropy": hl_balance, "lighter": lt_balance}
+                    await self.refresh_account()
                 except Exception as error:  # noqa: BLE001
-                    self.balances = {"at": beijing(now), "error": f"{type(error).__name__}: {error}"[:200]}
-            if now - last_log >= 300:
-                last_log = now
-                sync = sum(s.n_sync for s in self.syms.values())
-                raw = sum(s.n_raw for s in self.syms.values())
-                phantom = sum(s.n_phantom for s in self.syms.values())
-                log.info("运行 %.0f 分钟：同步样本 %d，过门槛 %d（其中滞后假信号 %d），发单 %d，完成周期 %d，累计净 %+.4f 美元；"
-                         "Entropy 推送延迟 P50 %.0fms", (now - self.started_at) / 60, sync, raw, phantom,
-                         sum(s.n_fire for s in self.syms.values()), self.totals["cycles"], self.totals["net_usd"],
-                         self.lag.p50)
-
-    async def _warm_prepare(self) -> None:
-        """实盘启动后慢慢把每个合约的杠杆设好（Lighter 限频紧，3 秒一个），信号来时就不用现设。"""
-        await asyncio.sleep(5)
-        for sym in self.syms.values():
-            if self._stop.is_set():
-                return
-            if sym.prepared or sym.busy or sym.position is not None or sym.lock:
-                continue
-            await self._prepare(sym)
-            await asyncio.sleep(3)
+                    self.balances = {"at": beijing(time.time()), "error": f"{type(error).__name__}: {error}"[:200]}
+                else:
+                    await self._check_consistency(fired)
+            if mono - last_log >= 300:
+                last_log = mono
+                c = self.counters
+                log.info("%s %s：%d 单；同步样本 %d，信号 %d（滞后假信号 %d，本地检查拦下 %d），发单 %d，平掉 %d 单，"
+                         "累计净 %+.4f 美元；Entropy 推送延迟 P50 %.0fms", self.s.symbol or "未选币种",
+                         STATE_TEXT[self.state], len(self.lots), c["sync"], c["signals"], c["phantom"], c["blocked"],
+                         c["fired"], self.totals["cycles"], self.totals["net_usd"], self.lag.p50)
 
     async def run(self) -> None:
-        loaded = self.baseline.load(self.store.baseline_path)
-        if loaded:
-            log.info("读回正常基差样本 %d 条", loaded)
         self._tasks = [asyncio.create_task(self.hl_feed.run()), asyncio.create_task(self.lt_feed.run()),
                        asyncio.create_task(self._baseline_loop()), asyncio.create_task(self._housekeeping())]
-        if self.cfg.live and self.cfg.execution.set_leverage:
-            self._tasks.append(asyncio.create_task(self._warm_prepare()))
         await self._stop.wait()
 
-    async def stop(self) -> None:
-        """停：不再开新仓，等在途的单子有结果，落盘。**不会**自动平掉已有的对冲仓位。"""
-        self.paused = self.paused or "正在停止"
+    async def shutdown(self) -> None:
+        """进程退出：不再发新单，等在途的单子有结果，落盘。已有的对冲仓位不会自动平。"""
+        resume = self.desired
+        if self.state != HALTED:
+            self.state = STOPPED
         self._stop.set()
-        deadline = time.time() + 20
-        while self._jobs and time.time() < deadline:
+        deadline = time.monotonic() + 20
+        while self._jobs and time.monotonic() < deadline:
             await asyncio.sleep(0.2)
         self.hl_feed.stop()
         self.lt_feed.stop()
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
-        try:
-            self.baseline.save(self.store.baseline_path)
-        except OSError:
-            pass
-        if self.paused == "正在停止":
-            self.paused = ""
+        if self.state != HALTED:
+            self.desired = resume          # 重启后回到原来的状态
         self.save_state()
 
-    # ================================================================ 面板操作
-    def pause(self, reason: str = "手动暂停") -> None:
-        self.paused = reason
-        self.store.event("paused", reason=reason)
-        self.save_state()
+    # ================================================================ 给面板的状态
+    def calibration(self) -> Dict[str, Any]:
+        values = sorted(self.calib)
+        n = len(values)
+        if n < 5:
+            return {"n": n}
 
-    def resume(self) -> None:
-        self.paused = ""
-        self.consecutive_failures = 0
-        self.store.event("resumed")
-        self.save_state()
+        def pick(q: float) -> float:
+            return round(values[min(n - 1, max(0, int(round(q * (n - 1)))))], 2)
 
-    async def unlock(self, symbol: str) -> str:
-        sym = self.syms.get(symbol)
-        if sym is None:
-            return "没有这个合约"
-        if sym.busy:
-            return "这个合约有单子在途，稍后再试"
-        outcome = await self._reconcile(sym)
-        self.save_state()
-        real = sym.last.get("real", "")
-        if outcome == "flat":
-            return f"已解锁：两家都是空仓（{real}）"
-        if outcome == "hedged":
-            return f"已解锁：两家持仓对冲，继续管（{real}）"
-        if outcome == "error":
-            return f"没解锁：{real}"
-        return f"没解锁：两家持仓还是不对冲（{real}）。先手动处理成都空仓或对冲。"
+        hit = sum(1 for v in values if v >= self.s.profit_bp)
+        return {"n": n, "p50": pick(0.5), "p75": pick(0.75), "p90": pick(0.9), "p95": pick(0.95), "p99": pick(0.99),
+                "max": round(values[-1], 2), "hit": hit, "hit_pct": round(hit / n * 100, 2)}
 
-    def close_now(self, symbol: str) -> str:
-        """手动立即平仓：按现在的盘口发两条只减仓 IOC（不看同步、不看盈亏）。"""
-        sym = self.syms.get(symbol)
-        if sym is None or sym.position is None:
-            return "这个合约没有仓位"
-        if sym.busy:
-            return "这个合约有单子在途"
-        if sym.lock:
-            return "这个合约锁着：先处理并解锁"
-        hl_book = self.hl_feed.book(sym.pair.hl.coin)
-        lt_book = self.lt_feed.book(sym.pair.lt.market_id)
-        if hl_book is None or lt_book is None or hl_book.top() is None or lt_book.top() is None:
-            return "盘口不可用，没有发单"
-        quote = make_quote(hl_book, lt_book, sym.position.max_qty)
-        mark = mark_position(sym.position, quote, float(sym.pair.fee_hl), float(sym.pair.fee_lt)) if quote else None
-        if self._fire_close(sym, "manual", hl_book, lt_book, mark, 0.0, time.monotonic_ns()):
-            return "已发出平仓单"
-        return "没有发单（盘口取不到限价）"
-
-    # ================================================================ 状态
-    def status(self) -> Dict[str, Any]:
-        now = time.time()
+    def overview(self) -> List[Dict[str, Any]]:
+        minutes = max((time.time() - self.started_at) / 60.0, 0.05)
         rows = []
         for symbol, sym in self.syms.items():
             pair = sym.pair
-            count, span = self.baseline.progress(symbol)
-            normal = self.baseline.normal(symbol, now)
-            position = sym.position
+            hl_book, lt_book = self._books(sym)
+            spread_e = spread_l = None
+            if hl_book is not None and hl_book.top():
+                bid, ask = hl_book.top()
+                spread_e = (ask - bid) / ((ask + bid) / 2) * 1e4
+            if lt_book is not None and lt_book.top():
+                bid, ask = lt_book.top()
+                spread_l = (ask - bid) / ((ask + bid) / 2) * 1e4
+            ref = self._ref_price(sym)
             rows.append({
-                "symbol": symbol, "hl_coin": pair.hl.coin, "lt_market": pair.lt.market_id,
-                "fee_rt_bp": round(pair.fee_round_trip_bp, 3),
-                "updates": {"hl": sym.n_hl, "lt": sym.n_lt}, "synced": sym.n_sync, "raw": sym.n_raw,
-                "phantom": sym.n_phantom, "noalign": sym.n_noalign, "fired": sym.n_fire,
-                "sync_age_sec": round(now - sym.last_sync_at, 1) if sym.last_sync_at else None,
-                "baseline": {"count": count, "span_sec": round(span), "ready": normal is not None,
-                             "median": round(normal.median, 3) if normal else None,
-                             "p10": round(normal.p10, 3) if normal else None,
-                             "p90": round(normal.p90, 3) if normal else None},
-                "last": sym.last, "lock": sym.lock, "busy": sym.busy,
-                "lock_until": beijing(sym.lock_until) if sym.lock_until else "",
-                "cooldown_sec": max(0.0, round(sym.cooldown_until - now, 1)),
-                "position": None if position is None else {
-                    **position.to_json(), "opened": beijing(position.opened_at),
-                    "held_sec": round(now - position.opened_at), "direction_text": DIRECTION_TEXT[position.direction],
-                    "notional": round(position.notional, 2), "mark": sym.last.get("mark")},
+                "symbol": symbol, "fee_rt_bp": round(pair.fee_round_trip_bp, 3),
+                "spread_e_bp": None if spread_e is None else round(spread_e, 2),
+                "spread_l_bp": None if spread_l is None else round(spread_l, 2),
+                "cost_bp": None if spread_e is None or spread_l is None
+                else round(spread_e + spread_l + pair.fee_round_trip_bp, 2),
+                "basis": sym.basis.summary(), "sync_per_min": round(sym.n_sync / minutes, 1),
+                "min_usd": round(pair.min_order_usd(ref), 1) if ref else None, "price": round(ref, 6) if ref else None,
+                "max_leverage": min(pair.hl.max_leverage, pair.lt.max_leverage),
             })
+        return rows
+
+    def status(self) -> Dict[str, Any]:
+        now = time.time()
+        sym = self.active
+        lots_view: List[Dict[str, Any]] = []
+        position: Dict[str, Any] = {}
+        market: Dict[str, Any] = {}
+        baseline: Dict[str, Any] = {"count": 0, "need": self.s.baseline_samples}
+        if sym is not None:
+            pair = sym.pair
+            market = dict(sym.last)
+            baseline = {**sym.basis.summary(), "need": self.s.baseline_samples,
+                        "ready": sym.basis.count >= self.s.baseline_samples}
+            hl_book, lt_book = self._books(sym)
+            fee_hl, fee_lt = float(pair.fee_hl), float(pair.fee_lt)
+            total_net = 0.0
+            marked = 0
+            for lot in self.lots:
+                mark = None
+                if hl_book is not None and lt_book is not None and lot.max_qty > 0:
+                    quote = make_quote(hl_book, lt_book, lot.max_qty)
+                    if quote is not None:
+                        mark = mark_position(lot, quote, fee_hl, fee_lt)
+                        total_net += mark.net_usd
+                        marked += 1
+                lots_view.append({"id": lot.id, "opened": beijing(lot.opened_at), "held_sec": round(now - lot.opened_at),
+                                  "qty_hl": str(lot.qty_hl), "qty_lt": str(lot.qty_lt), "hl_px": lot.hl_px,
+                                  "lt_px": lot.lt_px, "fill_entry_bp": round(lot.fill_entry_bp, 2),
+                                  "net_bp": None if mark is None else round(mark.net_bp, 2),
+                                  "net_usd": None if mark is None else round(mark.net_usd, 4),
+                                  "adopted": lot.adopted})
+            if self.lots:
+                notional = sum(l.notional for l in self.lots)
+                position = {
+                    "direction": self.lots[0].direction, "direction_text": DIRECTION_TEXT[self.lots[0].direction],
+                    "qty_hl": str(sum((l.qty_hl for l in self.lots), Decimal(0))),
+                    "qty_lt": str(sum((l.qty_lt for l in self.lots), Decimal(0))),
+                    "notional": round(notional, 2),
+                    "avg_entry_bp": round(sum(l.fill_entry_bp * l.notional for l in self.lots) / notional, 2)
+                    if notional else None,
+                    "net_usd_now": round(total_net, 4) if marked == len(self.lots) else None,
+                }
+        fire = sorted(self.fire_ms)
         cycles = self.totals["cycles"]
         return {
-            "now": beijing(now), "mode": self.cfg.mode, "uptime_sec": round(now - self.started_at),
-            "session": us_session(now), "blocked": self.opening_blocked(now), "paused": self.paused,
-            "sync_ms": self.cfg.strategy.sync_ms, "lag_guard": self.cfg.strategy.lag_guard,
-            "entry_mode": self.cfg.strategy.entry.mode,
-            "hl_lag_ms": {"p50": round(self.lag.p50), "p90": round(self.lag.p90), "n": self.lag.count},
+            "now": beijing(now), "mode": self.mode, "live": self.live, "connected": self.connected,
+            "state": self.state, "state_text": STATE_TEXT[self.state], "halt_reason": self.halt_reason,
+            "symbol": self.s.symbol, "busy": self.busy, "units": len(self.lots), "max_units": self.s.max_units,
+            "blocked": self.opening_blocked(), "block_note": self.block_note,
+            "baseline": baseline, "market": market, "position": position, "lots": lots_view,
+            "counters": self.counters, "calibration": self.calibration(),
+            "latency": {"fire_ms_p50": round(fire[len(fire) // 2], 2) if fire else None,
+                        "fire_ms_max": round(fire[-1], 2) if fire else None,
+                        "hl_lag_p50": round(self.lag.p50), "hl_lag_p90": round(self.lag.p90), "hl_lag_n": self.lag.count,
+                        "last_order": self.last_order},
             "feeds": {"entropy": self.hl_feed.stats.view(), "lighter": self.lt_feed.stats.view()},
             "brokers": {"entropy": self.hl.health(), "lighter": self.lt.health()},
-            "balances": self.balances, "daily": self.daily,
+            "balances": self.balances, "real": self.real, "daily": self.daily,
             "totals": {**self.totals, "win_rate": round(self.totals["wins"] / cycles, 3) if cycles else None},
-            "symbols": rows, "recent": list(self.recent), "alerts": list(self.alerts),
+            "recent": list(self.recent)[:40], "alerts": list(self.alerts)[:40],
+            "oi_capped": bool(sym and sym.pair.hl.coin in self.oi_capped), "overview": self.overview(),
         }

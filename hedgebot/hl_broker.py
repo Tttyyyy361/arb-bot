@@ -110,6 +110,7 @@ class HyperliquidBroker(Broker):
         self.by_coin = {p.hl.coin: s for s, p in pairs.items()}
         self.dexes = sorted({p.hl.dex for p in pairs.values()})
         self._session: Optional[aiohttp.ClientSession] = None
+        self._order_session: Optional[aiohttp.ClientSession] = None     # 下单专用，一直保持热着，和查询分开
         self._nonce = 0
         self._prepared: Dict[str, Tuple[int, bool]] = {}
         self._keepalive: Optional[asyncio.Task] = None
@@ -125,6 +126,9 @@ class HyperliquidBroker(Broker):
             raise BrokerError(f"hyperliquid.api_private_key 不是合法私钥：{error}")
         self._session = aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(limit=8, keepalive_timeout=75),
+            headers={"Content-Type": "application/json"})
+        self._order_session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=2, keepalive_timeout=75),
             headers={"Content-Type": "application/json"})
         owner_role = await self._info({"type": "userRole", "user": self.account})
         owner_kind = owner_role.get("role") if isinstance(owner_role, dict) else None
@@ -148,25 +152,37 @@ class HyperliquidBroker(Broker):
                 raise BrokerError(f"api_private_key 对应的地址 {self.agent} 是 {kind}，不是 API 钱包；"
                                   "account_address 填主钱包地址，api_private_key 填 API 钱包私钥")
         else:
-            log.warning("api_private_key 是主钱包自己的私钥：能用，但建议换成只能下单、不能提币的 API 钱包")
+            raise BrokerError("填的是主钱包自己的私钥，这里不收（它能提币）。请到 app.hyperliquid.xyz/API "
+                              "生成并授权一个 API 钱包，填 API 钱包的私钥")
         mode = await self._info({"type": "userAbstraction", "user": self.account})
         self.account_mode = mode if isinstance(mode, str) else "unknown"
+        await self._warm()
         if self.keepalive_sec > 0:
             self._keepalive = asyncio.create_task(self._keep_warm())
 
     async def stop(self) -> None:
         if self._keepalive:
             self._keepalive.cancel()
-        if self._session:
-            await self._session.close()
-            self._session = None
+        for session in (self._session, self._order_session):
+            if session:
+                await session.close()
+        self._session = self._order_session = None
+
+    async def _ping(self) -> None:
+        assert self._order_session is not None
+        async with self._order_session.post(self.info_url, json={"type": "exchangeStatus"},
+                                            timeout=self.timeout) as resp:
+            await resp.read()
+
+    async def _warm(self) -> None:
+        """让下单专用的两条连接都热着（两个请求同时发，各占一条）：信号来了不用握手。`exchangeStatus` 权重 2。"""
+        await asyncio.gather(self._ping(), self._ping(), return_exceptions=True)
 
     async def _keep_warm(self) -> None:
-        """保持一条热连接：空闲后第一单不用重新握手。`exchangeStatus` 权重 2。"""
         while True:
             await asyncio.sleep(self.keepalive_sec)
             try:
-                await self._info({"type": "exchangeStatus"})
+                await self._warm()
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001
@@ -186,14 +202,14 @@ class HyperliquidBroker(Broker):
 
     async def _exchange(self, action: Dict[str, Any]) -> Tuple[int, Optional[str], float]:
         """签名并发出。返回 (HTTP 状态, 正文, 写出请求前花的毫秒)。传输层异常原样抛出。"""
-        assert self._session is not None
+        assert self._order_session is not None
         started = time.perf_counter()
         nonce = self._next_nonce()
         signature = hl_sign.sign_l1_action(self.cfg.api_private_key, action, nonce)
         payload = json.dumps({"action": action, "nonce": nonce, "signature": signature, "vaultAddress": None},
                              separators=(",", ":"))
         send_ms = (time.perf_counter() - started) * 1000
-        async with self._session.post(self.exchange_url, data=payload, timeout=self.timeout) as resp:
+        async with self._order_session.post(self.exchange_url, data=payload, timeout=self.timeout) as resp:
             try:
                 text = await resp.text()
             except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeDecodeError):
@@ -284,7 +300,6 @@ class HyperliquidBroker(Broker):
                 return
             result.filled_qty = size
             result.avg_px = float(value / size)
-            result.fee_usd = fee
             result.order_id = str(mine[0].get("oid") or result.order_id)
             result.status = FILLED if size >= result.req_qty else PARTIAL
             result.detail = f"下单应答不明，按成交记录核实：成交 {size}"

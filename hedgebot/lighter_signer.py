@@ -103,7 +103,7 @@ class LighterSigner:
                 "Lighter 签名库的 SHA-256 不在官方 release 名单里，拒绝加载。\n"
                 f"  文件: {path}\n  实际: {digest}\n"
                 "  认可: " + ", ".join(f"{v['version']}={k[:12]}…" for k, v in KNOWN_SIGNERS.items()) + "\n"
-                "  确认是你自己核对过的官方新版，就在 config.yaml 的 lighter.signer_sha256 里填上这个值。"
+                "  重新运行 ./install.sh 会下载并校验官方版本。"
             )
         self.path = path
         self.sha256 = digest

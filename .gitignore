@@ -1,10 +1,10 @@
 # 凭据与本机数据：绝不进仓库
-config.yaml
-*.local.yaml
-.env
 data/
 lib/
 *.so
+*.pem
+.env
+config.yaml
 
 # Python
 .venv/

@@ -110,6 +110,25 @@ class Broker:
     def health(self) -> Dict[str, Any]:
         return {}
 
+    def why_not_ready(self) -> str:
+        """现在发单会不会被耽搁或被拒（nonce 没准备好、限频额度不够……）。能发返回空串。只看本地的数，不发请求。"""
+        return ""
+
+    def headroom(self) -> Optional[int]:
+        """限频额度还剩几个请求。None = 不限。"""
+        return None
+
+    async def freshen(self) -> None:
+        """一单做完之后的收尾（比如把 nonce 重读好），别拖到下一单发出之前。"""
+        return None
+
+    def hint_elapsed(self, ms: float) -> None:
+        """（只有纸面用）上一条腿从发出到有结果花了多久。实盘什么都不做。"""
+        return None
+
+
+PAPER_REAL_RTT_MS = 25.0      # 实盘里 Entropy 下单往返的实测量级（16～34ms）
+
 
 class PaperBroker(Broker):
     """纸面：拿真实盘口模拟 IOC。等一段模拟延迟后，按**那一刻**的盘口在限价内逐档吃，吃到多少算多少。
@@ -126,6 +145,14 @@ class PaperBroker(Broker):
         self._fee_of = fee_of
         self._pos: Dict[str, VenuePosition] = {}
         self._seq = 0
+        self._head_start = 0.0
+
+    def hint_elapsed(self, ms: float) -> None:
+        """「先 Entropy 后 Lighter」时，纸面里第一条腿等了一整段模拟延迟才有结果，实盘只要一个往返（约 25ms）。
+
+        多等的那一段从这条腿的模拟延迟里扣掉，不然纸面会把第二条腿算得比实盘慢。
+        """
+        self._head_start = max(0.0, ms - PAPER_REAL_RTT_MS) / 1000.0
 
     def _step(self, pair: Pair) -> Decimal:
         return Decimal(1).scaleb(-pair.hl.sz_decimals) if self.venue == HL else lt_qty_step(pair.lt)
@@ -137,8 +164,9 @@ class PaperBroker(Broker):
         result = LegResult(venue=self.venue, status=UNFILLED, is_buy=is_buy, req_qty=qty, limit_px=limit_px,
                            reduce_only=reduce_only, order_id=f"paper-{self.venue}-{self._seq}",
                            sent_wall_ms=int(time.time() * 1000))
-        if self._latency:
-            await asyncio.sleep(self._latency)
+        delay, self._head_start = max(0.0, self._latency - self._head_start), 0.0
+        if delay:
+            await asyncio.sleep(delay)
         want = qty
         held = self._pos.get(pair.symbol)
         if reduce_only:
@@ -201,6 +229,9 @@ class PaperBroker(Broker):
             held.qty = new_qty
         else:                                  # 反手
             self._pos[symbol] = VenuePosition(qty=new_qty, entry_px=price)
+
+    def reset(self) -> None:
+        self._pos.clear()
 
     def seed(self, symbol: str, qty: Decimal, entry_px: float) -> None:
         """重启时把上次没平的纸面仓位放回来。"""
