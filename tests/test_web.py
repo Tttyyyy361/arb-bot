@@ -62,7 +62,8 @@ class AuthTest(PanelCase):
     async def test_nothing_is_readable_without_a_session(self):
         for path in ("/api/status", "/api/trades.csv"):
             self.assertEqual((await self.client.get(path)).status, 401)
-        for path in ("/api/settings", "/api/credentials", "/api/mode", "/api/action", "/api/password", "/api/logout"):
+        for path in ("/api/settings", "/api/credentials", "/api/mode", "/api/action", "/api/password", "/api/logout",
+                     "/api/lighter-accounts"):
             status, body = await self.post(path, {})
             self.assertEqual(status, 401, path)
         self.assertEqual((await self.client.get("/api/nope")).status, 401)
@@ -204,6 +205,30 @@ class FlowTest(PanelCase):
         self.assertEqual(status, 400)
         resp = await self.client.get("/api/trades.csv")
         self.assertEqual(resp.status, 200)
+
+    async def test_lighter_account_lookup_by_wallet_address(self):
+        self.boot()
+        await self.login()
+        asked = []
+
+        async def public(endpoint, params):
+            asked.append((endpoint, params))
+            return {"code": 200, "sub_accounts": [{"index": 1305, "account_type": 1}, {"index": 1200, "account_type": 0}]}
+        self.core._lighter_public = public
+        status, body = await self.post("/api/lighter-accounts", {"address": OWNER})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["accounts"], [{"index": 1200, "main": True}, {"index": 1305, "main": False}])
+        self.assertIn("1200（主账户）", body["message"])
+        self.assertEqual(asked, [("accountsByL1Address", {"l1_address": OWNER})])        # 只发了地址
+
+        async def nothing(endpoint, params):
+            return {"code": 21100, "message": "account not found"}
+        self.core._lighter_public = nothing
+        status, body = await self.post("/api/lighter-accounts", {"address": OWNER})
+        self.assertEqual((status, body["accounts"]), (200, []))
+        self.assertIn("没有账户", body["message"])
+        status, body = await self.post("/api/lighter-accounts", {"address": "0x123"})
+        self.assertEqual(status, 400)
 
     async def test_live_needs_complete_and_verified_credentials(self):
         self.boot()

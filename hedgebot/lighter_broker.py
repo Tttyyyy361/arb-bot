@@ -227,9 +227,12 @@ class LighterBroker(Broker):
                 "这一套（主网的 key 不通用），以及这把 key 是不是已经在网页上建好了")
         tick = limits.get("current_taker_fee_tick") if isinstance(limits, dict) else None
         self.taker_fee_tick = int(tick) if isinstance(tick, (int, float)) and tick >= 0 else None
-        tier = str(limits.get("user_tier") or "").lower() if isinstance(limits, dict) else ""
-        self.tier = tier or ("standard" if self.taker_fee_tick in (0, None) else "paid")
-        self.rest_limit, self.tx_limit = LIMITS.get(self.tier, LIMITS_PAID)
+        # 账户档位：只有明确认出是付费档才放宽限频，认不出来一律按标准账户（最紧的那档）算。
+        tier = " ".join(str(limits.get(key) or "") for key in ("user_tier", "user_tier_name")).strip().lower() \
+            if isinstance(limits, dict) else ""
+        paid = any(word in tier for word in ("premium", "plus", "builder", "advanced"))
+        self.tier = tier or "standard"
+        self.rest_limit, self.tx_limit = LIMITS_PAID if paid else LIMITS["standard"]
         await self._refresh_nonce()
         await self._warm()
         self._feed_task = asyncio.create_task(self._feed_loop())

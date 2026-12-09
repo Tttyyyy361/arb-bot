@@ -51,6 +51,7 @@ apt update && apt install -y git && git clone https://github.com/Tttyyyy361/arb-
   **API 钱包**，把它的私钥填进来。这把钥匙只能下单、不能提币。**主钱包私钥、助记词不要填**，填了程序也不收。
 - **Lighter**：在 robinhoodchain.lighter.xyz 上建一把 API key，填账户序号、API key 序号、API 私钥。
   给机器人单独建一把，别和别的程序共用。主网（app.lighter.xyz）的 key 不通用。
+  不知道账户序号：把钱包地址填进下面那一栏，点「查账户序号」。
 - 点「保存并验证」→ 下面能看到两家的余额和现有持仓 → 点「实盘」。
 
 钱要放对地方：Entropy 这边，Hyperliquid 标准账户每个 dex 的保证金是分开的，USDC 要在 Entropy（io）里；统一账户则各 dex 共用。

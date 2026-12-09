@@ -245,6 +245,39 @@ class App:
                 await asyncio.gather(hl.stop(), lt.stop(), return_exceptions=True)
             return {"ok": True, "message": "已保存，验证通过。现在是纸面模式；要下真单点「切到实盘」。"}
 
+    async def _lighter_public(self, endpoint: str, params: Dict[str, str]) -> Any:
+        """Lighter 的公开只读接口（不带任何凭据）。"""
+        spend = getattr(self._lt, "_spend", None)
+        if spend is not None:
+            spend()
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{M.LIGHTER_BASE_URL}/api/v1/{endpoint}", params=params,
+                                   timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                return await resp.json(content_type=None)
+
+    async def lighter_accounts(self, address: str) -> Dict[str, Any]:
+        """按钱包地址查 Lighter（Robinhood Chain）上的账户序号。公开接口，只发地址，不碰私钥。"""
+        address = str(address or "").strip()
+        if not (address.startswith("0x") and len(address) == 42 and all(c in "0123456789abcdefABCDEF" for c in address[2:])):
+            raise ConfigError("钱包地址要是 0x 开头的 42 位地址")
+        try:
+            data = await self._lighter_public("accountsByL1Address", {"l1_address": address})
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
+            raise ConfigError(f"没查到：连 Lighter 出错（{type(error).__name__}），稍后再试")
+        rows = data.get("sub_accounts") if isinstance(data, dict) else None
+        accounts = []
+        for row in rows or []:
+            try:
+                accounts.append({"index": int(row["index"]), "main": int(row.get("account_type", 0)) == 0})
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not accounts:
+            return {"accounts": [], "message": "这个地址在 Lighter（Robinhood Chain）上没有账户。先到 robinhoodchain.lighter.xyz "
+                                               "用这个钱包存一笔钱开户；主网（app.lighter.xyz）的账户不通用。"}
+        accounts.sort(key=lambda a: (not a["main"], a["index"]))
+        text = "、".join(f"{a['index']}（{'主账户' if a['main'] else '子账户'}）" for a in accounts)
+        return {"accounts": accounts, "message": f"查到了：账户序号 {text}。已经帮你填上第一个。"}
+
     async def update_settings(self, raw: Dict[str, Any]) -> str:
         engine = self._need_engine()
         raw = dict(raw or {})

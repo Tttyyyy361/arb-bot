@@ -207,7 +207,8 @@ ol{margin:6px 0 0 18px;padding:0;color:#aab4c3}
 <h3>Lighter（robinhoodchain.lighter.xyz 那一套，主网的不通用）</h3>
 <div class="row"><div><label>账户序号</label><input id="c-lt-account" autocomplete="off"></div><div><label>API key 序号</label><input id="c-lt-index" autocomplete="off"></div></div>
 <label>API 私钥</label><input id="c-lt-key" type="password" autocomplete="new-password" spellcheck="false">
-<div class="note">给机器人单独建一把 API key，别和别的程序共用。</div>
+<div class="note">在 robinhoodchain.lighter.xyz 上建一把 API key（建的时候会给出 key 序号和私钥）。给机器人单独建一把，别和别的程序共用。</div>
+<div class="row gap"><div><input id="c-lt-wallet" autocomplete="off" spellcheck="false" placeholder="不知道账户序号？填钱包地址"></div><div><button id="b-lookup">查账户序号</button></div></div>
 <div class="gap"><button id="b-creds" class="primary">保存并验证</button> <button data-act="reconnect">重新连接</button></div>
 <div class="note">私钥只存在这台服务器上（data/secrets.json，仅本程序可读）。保存之后任何地方都读不回来，这里也不会再显示。</div>
 <h3>余额与真实持仓</h3>
@@ -344,6 +345,13 @@ $('b-creds').addEventListener('click', async () => {
   try { const j = await api('/api/credentials', body); say(j.message, j.ok === false); $('c-hl-key').value = ''; $('c-lt-key').value = ''; filled.creds = false; }
   catch (err) { say(err.message, true); }
   $('b-creds').disabled = false; tick();
+});
+$('b-lookup').addEventListener('click', async () => {
+  try {
+    const j = await api('/api/lighter-accounts', {address: $('c-lt-wallet').value.trim()});
+    if (j.accounts && j.accounts.length) $('c-lt-account').value = j.accounts[0].index;
+    say(j.message, !(j.accounts && j.accounts.length));
+  } catch (err) { say(err.message, true); }
 });
 $('b-pass').addEventListener('click', async () => {
   try { const j = await api('/api/password', {old: $('p-old').value, new: $('p-new').value}); $('p-old').value = ''; $('p-new').value = ''; say(j.message); show(false); }
@@ -568,6 +576,10 @@ class WebPanel:
         result = await self.core.save_credentials(await self._body(request))
         return self._say(result["message"], ok=result["ok"])
 
+    async def _lighter_accounts(self, request: web.Request) -> web.Response:
+        result = await self.core.lighter_accounts((await self._body(request)).get("address"))
+        return self._say(result["message"], accounts=result["accounts"])
+
     async def _mode(self, request: web.Request) -> web.Response:
         return self._say(await self.core.set_mode(str((await self._body(request)).get("mode") or "")))
 
@@ -587,6 +599,7 @@ class WebPanel:
             web.post("/api/password", self._password), web.get("/api/status", self._status),
             web.post("/api/settings", self._settings), web.post("/api/credentials", self._credentials),
             web.post("/api/mode", self._mode), web.post("/api/action", self._action),
+            web.post("/api/lighter-accounts", self._lighter_accounts),
             web.get("/api/trades.csv", self._trades),
         ])
         return app
