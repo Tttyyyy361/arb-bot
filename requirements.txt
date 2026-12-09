@@ -1,0 +1,7 @@
+aiohttp>=3.9
+websockets>=12
+PyYAML>=6
+msgpack>=1.0
+coincurve>=19
+pycryptodome>=3.19
+tzdata
