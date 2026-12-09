@@ -207,7 +207,7 @@ class LighterBroker(Broker):
     # ---------------------------------------------------------------- 连接
     async def start(self) -> None:
         if not self.cfg.complete:
-            raise BrokerError("lighter.account_index / api_key_index / api_private_key 没填全")
+            raise BrokerError("账户序号 / API key 序号 / API 私钥没填全")
         try:
             self.signer = LighterSigner.load(self.cfg.signer_lib, self.cfg.signer_sha256 or None)
             self.signer.create_client(self.cfg.api_private_key, self.chain_id, self.key_index, self.account)
@@ -223,8 +223,8 @@ class LighterBroker(Broker):
             limits = await self._get("accountLimits", {"account_index": str(self.account)}, auth=True)
         except BrokerError as error:
             raise BrokerError(
-                f"Lighter 鉴权没通过（{error}）。核对 lighter.account_index / api_key_index / api_private_key "
-                "是不是 Robinhood Chain 这套（主网的 key 不通用），以及 key 是否已在网页上注册")
+                f"鉴权没通过（{error}）。核对账户序号 / API key 序号 / API 私钥是不是 robinhoodchain.lighter.xyz "
+                "这一套（主网的 key 不通用），以及这把 key 是不是已经在网页上建好了")
         tick = limits.get("current_taker_fee_tick") if isinstance(limits, dict) else None
         self.taker_fee_tick = int(tick) if isinstance(tick, (int, float)) and tick >= 0 else None
         tier = str(limits.get("user_tier") or "").lower() if isinstance(limits, dict) else ""

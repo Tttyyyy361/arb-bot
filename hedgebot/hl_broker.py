@@ -119,11 +119,11 @@ class HyperliquidBroker(Broker):
     # ---------------------------------------------------------------- 连接
     async def start(self) -> None:
         if not self.cfg.complete:
-            raise BrokerError("hyperliquid.account_address / api_private_key 没填")
+            raise BrokerError("账户地址 / API 钱包私钥没填")
         try:
             self.agent = hl_sign.address_of(self.cfg.api_private_key)
         except ValueError as error:
-            raise BrokerError(f"hyperliquid.api_private_key 不是合法私钥：{error}")
+            raise BrokerError(f"API 钱包私钥不是合法私钥：{error}")
         self._session = aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(limit=8, keepalive_timeout=75),
             headers={"Content-Type": "application/json"})
@@ -134,7 +134,7 @@ class HyperliquidBroker(Broker):
         owner_kind = owner_role.get("role") if isinstance(owner_role, dict) else None
         if owner_kind in ("subAccount", "vault", "agent"):
             raise BrokerError(
-                f"hyperliquid.account_address（{self.account}）是 {owner_kind}，本脚本只支持主账户："
+                f"账户地址（{self.account}）是 {owner_kind}，本程序只支持主账户："
                 "填存着钱的主钱包地址（子账户 / 金库下单要带 vaultAddress，这里没做）")
         if self.agent != self.account:
             role = await self._info({"type": "userRole", "user": self.agent})
@@ -143,14 +143,14 @@ class HyperliquidBroker(Broker):
             if kind == "agent" and owner == self.account:
                 pass
             elif kind == "agent":
-                raise BrokerError(f"这把 API 钱包（{self.agent}）授权给的是 {owner}，不是配置里的 account_address {self.account}")
+                raise BrokerError(f"这把 API 钱包（{self.agent}）授权给的是 {owner}，不是你填的账户地址 {self.account}")
             elif kind == "missing":
                 raise BrokerError(
                     f"这把 API 钱包（{self.agent}）在 Hyperliquid 上没有被任何账户授权。"
                     "到 app.hyperliquid.xyz/API 用 Entropy 那个钱包生成并授权（Authorize），再把私钥填进来。")
             else:
-                raise BrokerError(f"api_private_key 对应的地址 {self.agent} 是 {kind}，不是 API 钱包；"
-                                  "account_address 填主钱包地址，api_private_key 填 API 钱包私钥")
+                raise BrokerError(f"你填的私钥对应的地址 {self.agent} 是 {kind}，不是 API 钱包；"
+                                  "「账户地址」填存钱的主钱包地址，「API 钱包私钥」填 API 钱包的私钥")
         else:
             raise BrokerError("填的是主钱包自己的私钥，这里不收（它能提币）。请到 app.hyperliquid.xyz/API "
                               "生成并授权一个 API 钱包，填 API 钱包的私钥")

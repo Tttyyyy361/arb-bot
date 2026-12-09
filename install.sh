@@ -77,8 +77,8 @@ fi
 apt_install() {
   command -v apt-get >/dev/null 2>&1 || return 1
   say "用 apt 安装：$*"
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null || return 1
+  as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || return 1
+  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null 2>&1 || return 1
 }
 find_python() {
   local candidate

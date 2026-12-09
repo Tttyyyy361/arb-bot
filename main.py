@@ -16,6 +16,7 @@ import secrets
 import signal
 import ssl
 import sys
+import time
 from decimal import Decimal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,6 +26,8 @@ def setup_logging(level: str = "INFO") -> None:
     logging.basicConfig(level=getattr(logging, level, logging.INFO),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%m-%d %H:%M:%S",
                         stream=sys.stdout)
+    # 日志时间用北京时间（和面板、trades.csv 一致），不管服务器设的是什么时区
+    logging.Formatter.converter = lambda *args: time.gmtime(time.time() + 8 * 3600)
     logging.getLogger("websockets").setLevel(logging.WARNING)
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
@@ -92,8 +95,9 @@ async def cmd_serve(args: argparse.Namespace) -> int:
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(cert, key)
     if context is None and args.host not in LOCAL_HOSTS:
-        print(f"拒绝启动：要监听 {args.host}（外网能访问），但没有 TLS 证书（{cert}）。\n"
-              "私钥是在面板上填的，明文 HTTP 走公网会被看到。重新运行 ./install.sh 生成证书，"
+        why = "用了 --no-tls" if args.no_tls else f"没有 TLS 证书（{cert}）"
+        print(f"拒绝启动：要监听 {args.host}（外网能访问），但{why}。\n"
+              "面板密码和私钥都是在面板上填的，明文 HTTP 走公网会被看到。重新运行 ./install.sh 生成证书，"
               "或者用 --host 127.0.0.1 配合 SSH 隧道。")
         return 2
     panel = WebPanel(core, auth, args.host, args.port, context)
