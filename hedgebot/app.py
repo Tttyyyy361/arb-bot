@@ -243,7 +243,7 @@ class App:
                               "error": f"凭证通过了，但读余额没成功（{type(error).__name__}）"}
             finally:
                 await asyncio.gather(hl.stop(), lt.stop(), return_exceptions=True)
-            return {"ok": True, "message": "已保存，验证通过。现在是纸面模式；要下真单点「切到实盘」。"}
+            return {"ok": True, "message": "已保存，验证通过。现在是纸面模式；要下真单点「实盘」。"}
 
     async def _lighter_public(self, endpoint: str, params: Dict[str, str]) -> Any:
         """Lighter 的公开只读接口（不带任何凭据）。"""
