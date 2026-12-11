@@ -109,6 +109,7 @@ class Settings:
     exec_mode: str = "hl_first"
     sync_ms: float = 5.0               # 两家最新行情的到达时间差 <= 它才算同步样本
     lag_guard: bool = True             # 防假同步
+    two_way: bool = True               # 手里有单时反方向的信号也做：平掉一单（亏着也平）；关掉 = 只等这一单自己够门槛
     slippage_bp: float = 20.0          # IOC 限价 = 盘口吃到的最差一档 ± 它（最差能接受的价，不是成交价）
     baseline_samples: int = 1000       # 启动后先采这么多个基差样本；正常基差 = 最近这么多个的中位数
     baseline_interval_ms: int = 500    # 多久采一个（1000 个 × 0.5 秒 ≈ 最近 8 分钟）
@@ -143,7 +144,7 @@ class Settings:
                 if value not in CHOICES[key]:
                     raise ConfigError(f"{key} 只能是 {' / '.join(CHOICES[key])}")
                 out[key] = value
-            elif key == "lag_guard":
+            elif key in ("lag_guard", "two_way"):
                 out[key] = bool(value)
             elif key == "symbol":
                 text = str(value or "").strip().upper()

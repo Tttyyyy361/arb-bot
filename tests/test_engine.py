@@ -159,6 +159,12 @@ class EngineCase(unittest.IsolatedAsyncioTestCase):
         self.clock.now += 2
         self.stable_lt(bid, ask)
 
+    def drift_baseline(self, normal_bp):
+        """正常基差慢慢走到了 normal_bp（Entropy 长期比 Lighter 贵这么多）。"""
+        basis = self.engine.syms["NVDA"].basis
+        for _ in range(50):
+            basis.add(normal_bp)
+
     async def settle(self):
         for _ in range(200):
             jobs = list(self.engine._jobs)
@@ -254,6 +260,48 @@ class LadderTest(EngineCase):
         self.assertEqual((engine.lots[0].hl_px, engine.lots[0].lt_px), (100.02, 100.20))
         self.assertGreater((await self.hl.positions())["NVDA"].qty, 0)
         self.assertLess((await self.lt.positions())["NVDA"].qty, 0)
+
+    async def test_reverse_signal_closes_a_unit_even_at_a_loss_then_flips(self):
+        engine = await self.started()
+        self.stable_lt(100.00, 100.02)
+        await self.signal(100.20, 100.22)
+        await self.signal(100.30, 100.32)               # 两单都是卖 Entropy、买 Lighter
+        self.assertEqual([l.direction for l in engine.lots], [LONG_LT, LONG_LT])
+        self.drift_baseline(50.0)                       # 基差走远了：Entropy 现在长期贵 50bp
+        await self.signal(100.40, 100.42)               # 只贵 40bp = 相对偏便宜：反方向的信号
+        self.assertEqual([l.hl_px for l in engine.lots], [100.20])      # 先平成交价差好的那一单
+        row = self.trades()[0]
+        self.assertEqual((row["close_reason"], row["hl_open_px"]), ("reverse_signal", "100.3"))
+        self.assertLess(float(row["net_usd"]), 0)       # 这一单自己是亏的，照平
+        self.assertLess(float(row["signal_close_net_bp"]), 1.0)
+        await self.signal(100.40, 100.42)
+        self.assertEqual(engine.lots, [])
+        self.assertEqual(await self.hl.positions(), {})
+        await self.signal(100.40, 100.42)               # 平到 0 了：同一个信号开反方向
+        self.assertEqual([l.direction for l in engine.lots], [LONG_HL])
+        self.assertEqual(engine.state, RUNNING)
+
+    async def test_two_way_off_ignores_the_reverse_signal(self):
+        engine = await self.started(two_way=False)
+        self.stable_lt(100.00, 100.02)
+        await self.signal(100.20, 100.22)
+        self.drift_baseline(50.0)
+        await self.signal(100.40, 100.42)
+        self.assertEqual([l.direction for l in engine.lots], [LONG_LT])
+        self.assertEqual(self.trades(), [])
+
+    async def test_reverse_signal_must_survive_the_lag_guard(self):
+        engine = await self.started()
+        self.stable_lt(100.00, 100.02)
+        await self.signal(100.20, 100.22)
+        self.drift_baseline(50.0)
+        self.clock.now += 2
+        self.push_lt(99.90, 99.92, age_ms=1000, notify=False)       # 0.23 秒前 Lighter 还在 99.90
+        self.push_lt(100.00, 100.02, age_ms=5, notify=False)        # 刚涨上来：信号是 Entropy 没跟上造成的
+        await self.signal(100.40, 100.42)
+        self.assertEqual([l.direction for l in engine.lots], [LONG_LT])
+        self.assertEqual(self.trades(), [])
+        self.assertEqual(engine.counters["phantom"], 1)
 
     async def test_negative_baseline_direction_is_not_disabled(self):
         """正常基差 = +20bp（Entropy 长期贵 20bp）：现在两家一样 = Lighter 相对偏贵，照样开（开仓价差本身是负的）。"""
@@ -610,6 +658,18 @@ class ButtonsTest(EngineCase):
         await self.signal(100.01, 100.03)
         self.assertEqual((engine.lots, engine.state, engine.desired), ([], STOPPED, STOPPED))
         self.assertIn("没有仓位", await engine.drain())
+
+    async def test_orderly_exit_also_steps_back_on_reverse_signals(self):
+        engine = await self.two_units()
+        await engine.drain()
+        self.drift_baseline(50.0)                       # 价差走远了，这两单自己够不到门槛
+        await self.signal(100.40, 100.42)
+        self.assertEqual((len(engine.lots), engine.state), (1, DRAINING))
+        await self.signal(100.40, 100.42)
+        self.assertEqual((engine.lots, engine.state), ([], STOPPED))
+        await self.signal(100.40, 100.42)               # 退出完了，不会再开反方向
+        self.assertEqual(engine.lots, [])
+        self.assertEqual({r["close_reason"] for r in self.trades()}, {"reverse_signal"})
 
     async def test_flatten_closes_everything_at_market(self):
         engine = await self.two_units()

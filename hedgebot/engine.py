@@ -5,7 +5,10 @@
 一次只做面板上选中的那一个币。仓位按「单」叠：每单 = 两家各一条腿，数量相等、方向相反。
   开一单：贵的那边卖、便宜的那边买，两张带限价保护的 IOC。
   平一单：把「现在平掉最赚」的那一单两条腿只减仓平掉。
-  单数到了上限（max_units）只平不开；手里没单时两个方向都能开，有单时只往同一个方向加。
+  单数到了上限（max_units）只平不开；手里没单时两个方向都能开，有单时同方向的信号加一单。
+  两家都是净持仓，手里有单时反方向开仓其实就是平仓。two_way（默认开）：反方向的信号达标了就平掉一单
+  （挑成交价差最好的那一单，它自己亏着也平，亏损落袋），平到 0 以后下一个信号哪边达标开哪边。
+  two_way 关掉 = 反方向的信号不理，只等手里的单自己够门槛才平（价差一直不回来就会卡住）。
 
 什么时候开 / 平（单位 bp = 0.01%）
   正常基差 = 最近 baseline_samples 个中间价基差样本的中位数（启动后先采够这么多个才开仓）。
@@ -441,21 +444,34 @@ class Engine:
         # ---- 能不能平一单：挑现在平掉最赚的那一单 ----
         close_lot: Optional[Position] = None
         close_mark: Optional[Mark] = None
+        close_reason = "take_profit"
+        close_excess = 0.0
+        best: Optional[Position] = None
+        best_mark: Optional[Mark] = None
         if lots:
             best = max(lots, key=lambda lot: lot.fill_entry_bp)
             best_quote = make_quote(hl_book, lt_book, best.max_qty) if best.max_qty > 0 else None
             if best_quote is not None:
-                mark = mark_position(best, best_quote, fee_hl, fee_lt)
-                sym.last["close_mark"] = mark.view()
-                if mark.net_bp >= s.profit_bp:
-                    close_lot, close_mark = best, mark
-        # ---- 能不能再开一单 ----
+                best_mark = mark_position(best, best_quote, fee_hl, fee_lt)
+                sym.last["close_mark"] = best_mark.view()
+                if best_mark.net_bp >= s.profit_bp:
+                    close_lot, close_mark = best, best_mark
+                    close_excess = best_mark.net_bp - s.profit_bp
+        # ---- 能不能再开一单；手里有单时，反方向的信号 = 平掉一单（两家都是净持仓，反向开仓本来就是平仓） ----
         open_view: Optional[EntryView] = None
-        if self.state == RUNNING and views and normal_bp is not None and len(lots) < s.max_units:
-            held = lots[0].direction if lots else None
-            good = [v for v in views if v.ok and (held is None or v.direction == held)]
-            if good:
-                open_view = max(good, key=lambda v: v.excess_bp)
+        reverse_view: Optional[EntryView] = None
+        held = lots[0].direction if lots else None
+        good = [v for v in views if v.ok] if views and normal_bp is not None else []
+        if self.state == RUNNING and len(lots) < s.max_units:
+            same = [v for v in good if held is None or v.direction == held]
+            if same:
+                open_view = max(same, key=lambda v: v.excess_bp)
+        if s.two_way and held is not None and close_lot is None and best is not None and best_mark is not None:
+            against = [v for v in good if v.direction != held]
+            if against:                     # 这一单自己还没到门槛，但反方向的信号达标了：照信号走，平掉最不亏的那一单
+                reverse_view = against[0]
+                close_lot, close_mark, close_reason = best, best_mark, "reverse_signal"
+                close_excess = reverse_view.excess_bp
         if open_view is None and close_lot is None:
             return
         self.counters["signals"] += 1
@@ -467,7 +483,7 @@ class Engine:
                 return
         order = []
         if close_lot is not None and close_mark is not None:
-            order.append(("close", close_mark.net_bp - s.profit_bp))
+            order.append(("close", close_excess))
         if open_view is not None:
             order.append(("open", open_view.excess_bp))
         order.sort(key=lambda item: item[1], reverse=True)      # 两个都成立：先做超出门槛多的那个
@@ -477,11 +493,16 @@ class Engine:
                 assert close_lot is not None
                 if s.lag_guard:
                     aligned_quote = make_quote(hl_book, aligned_book, close_lot.max_qty)
-                    if aligned_quote is None or \
-                            mark_position(close_lot, aligned_quote, fee_hl, fee_lt).net_bp < s.profit_bp:
+                    if aligned_quote is None:
+                        still = False
+                    elif reverse_view is not None:      # 反方向信号平仓：对齐后那个信号也要成立
+                        still = entry_view(aligned_quote, reverse_view.direction, fees_bp, normal_bp, rules).ok
+                    else:
+                        still = mark_position(close_lot, aligned_quote, fee_hl, fee_lt).net_bp >= s.profit_bp
+                    if not still:
                         self.counters["phantom"] += 1
                         continue
-                plan = self._close_plan(close_lot, hl_book, lt_book, "take_profit", skew_ms, signal_ns, close_mark)
+                plan = self._close_plan(close_lot, hl_book, lt_book, close_reason, skew_ms, signal_ns, close_mark)
             else:
                 assert open_view is not None and qty is not None and quote is not None
                 if s.lag_guard:
