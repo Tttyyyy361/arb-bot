@@ -475,16 +475,63 @@ class HaltTest(EngineCase):
         await self.signal(100.20, 100.22)
         return self.engine
 
-    async def test_both_legs_fire_with_protected_limits(self):
+    async def test_entropy_limit_is_the_signal_price_and_lighter_keeps_the_wide_limit(self):
         engine = await self.open_with([], [])
+        self.assertTrue(engine.s.tight)                 # 默认就是紧限价
         self.assertEqual(len(engine.lots), 1)
         hl_order, lt_order = self.hl.orders[0], self.lt.orders[0]
         self.assertEqual((hl_order["buy"], lt_order["buy"]), (False, True))
         self.assertEqual(hl_order["qty"], lt_order["qty"])
         self.assertFalse(hl_order["reduce_only"] or lt_order["reduce_only"])
-        # 限价 = 盘口吃到的那一档 ± 20bp（允许打穿到哪，不是成交价）
-        self.assertAlmostEqual(float(hl_order["limit"]), 100.20 * (1 - 0.002), places=6)
+        self.assertEqual(float(hl_order["limit"]), 100.20)      # Entropy：就是信号那一刻看到的买一价，一分不让
+        # Lighter：盘口吃到的那一档 ± 20bp（允许打穿到哪，不是成交价）
         self.assertAlmostEqual(float(lt_order["limit"]), 100.02 * (1 + 0.002), places=6)
+
+    async def test_entropy_tolerance_and_tight_off(self):
+        await self.open_with([], [], hl_tol_bp=1.0)
+        self.assertAlmostEqual(float(self.hl.orders[0]["limit"]), 100.20 * (1 - 0.0001), places=6)
+        await self.open_with([], [], tight=False)
+        self.assertAlmostEqual(float(self.hl.orders[0]["limit"]), 100.20 * (1 - 0.002), places=6)
+
+    async def test_entropy_miss_voids_the_order_and_lighter_is_never_sent(self):
+        engine = await self.open_with([UNFILLED, UNFILLED, UNFILLED, UNFILLED, (FILLED, 100.20)], [(FILLED, 100.02)])
+        for _ in range(3):                              # 连着作废不算异常：不停机、不歇 15 秒
+            await self.signal(100.20, 100.22)
+        self.assertEqual((engine.state, engine.lots, engine.totals["misses"]), (RUNNING, [], 4))
+        self.assertEqual(self.lt.orders, [])
+        self.assertEqual(await self.hl.positions(), {})
+        await self.signal(100.20, 100.22)               # 这次价还在：成交，Lighter 才发
+        self.assertEqual((len(engine.lots), len(self.lt.orders)), (1, 1))
+
+    async def test_tight_limit_never_fires_both_legs_at_once(self):
+        engine = await self.open_with([UNFILLED], [(FILLED, 100.02)], exec_mode="both")
+        self.assertEqual((engine.state, engine.lots, self.lt.orders), (RUNNING, [], []))
+
+    async def test_close_miss_keeps_the_unit_hedged_and_retries(self):
+        engine = await self.open_with([(FILLED, 100.20), UNFILLED, (FILLED, 100.03)],
+                                      [(FILLED, 100.03), (FILLED, 100.00)], max_units=1)
+        self.assertEqual(len(engine.lots), 1)
+        await self.signal(100.01, 100.03)               # 该平了，但 Entropy 按看到的价没成交
+        lot = engine.lots[0]
+        self.assertEqual((engine.state, lot.qty_hl, lot.qty_lt), (RUNNING, Decimal("0.499"), Decimal("0.499")))
+        self.assertEqual(len(self.lt.orders), 1)        # Lighter 的平仓单没有发
+        self.assertEqual(len(lot.extra["legs"]), 2)     # 没成交的腿不进这一单的记录
+        close_order = self.hl.orders[1]
+        self.assertTrue(close_order["reduce_only"] and close_order["buy"])
+        self.assertEqual(float(close_order["limit"]), 100.03)
+        await self.signal(100.01, 100.03)               # 再试：成交
+        self.assertEqual(engine.lots, [])
+        row = self.trades()[0]
+        self.assertEqual(float(row["open_hl_slip_bp"]), 0.0)
+        self.assertAlmostEqual(float(row["open_lt_slip_bp"]), 0.01 / 100.02 * 1e4, places=2)   # Lighter 买贵了 1 分
+        self.assertEqual((float(row["close_hl_slip_bp"]), float(row["close_lt_slip_bp"])), (0.0, 0.0))
+
+    async def test_flatten_ignores_the_tight_limit(self):
+        engine = await self.open_with([(FILLED, 100.20)], [(FILLED, 100.02)])
+        engine.flatten()
+        await self.settle()
+        self.assertEqual(engine.lots, [])
+        self.assertAlmostEqual(float(self.hl.orders[1]["limit"]), 100.22 * (1 + 0.002), places=6)
 
     async def test_single_leg_stops_the_whole_bot(self):
         engine = await self.open_with([(FILLED, 100.20)], [UNFILLED])
@@ -576,7 +623,7 @@ class HaltTest(EngineCase):
         self.assertEqual((hl_close["buy"], lt_close["buy"]), (True, False))
 
     async def test_firing_both_legs_at_once_turns_an_entropy_partial_into_a_single_leg(self):
-        engine = await self.open_with([(PARTIAL, "0.2", 100.20)], [(FILLED, 100.02)], exec_mode="both")
+        engine = await self.open_with([(PARTIAL, "0.2", 100.20)], [(FILLED, 100.02)], exec_mode="both", tight=False)
         self.assertEqual(engine.state, HALTED)          # 差 0.299 ≈ 30 美元
         self.assertIn("Entropy 成交 0.2，Lighter 成交 0.499", engine.halt_reason)
 

@@ -127,9 +127,6 @@ class Broker:
         return None
 
 
-PAPER_REAL_RTT_MS = 25.0      # 实盘里 Entropy 下单往返的实测量级（16～34ms）
-
-
 class PaperBroker(Broker):
     """纸面：拿真实盘口模拟 IOC。等一段模拟延迟后，按**那一刻**的盘口在限价内逐档吃，吃到多少算多少。
 
@@ -148,11 +145,10 @@ class PaperBroker(Broker):
         self._head_start = 0.0
 
     def hint_elapsed(self, ms: float) -> None:
-        """「先 Entropy 后 Lighter」时，纸面里第一条腿等了一整段模拟延迟才有结果，实盘只要一个往返（约 25ms）。
-
-        多等的那一段从这条腿的模拟延迟里扣掉，不然纸面会把第二条腿算得比实盘慢。
+        """「先 Entropy 后 Lighter」：实盘里 Entropy 要等到确认（中位约 0.75 秒）才发 Lighter，Lighter 再走自己的
+        300 多毫秒。纸面的两段模拟延迟已经按这个量级设好，这里不再扣时间（早先以为第一条腿只要 25ms，扣错了）。
         """
-        self._head_start = max(0.0, ms - PAPER_REAL_RTT_MS) / 1000.0
+        self._head_start = 0.0
 
     def _step(self, pair: Pair) -> Decimal:
         return Decimal(1).scaleb(-pair.hl.sz_decimals) if self.venue == HL else lt_qty_step(pair.lt)

@@ -25,8 +25,15 @@
   加上签名约 0.1～0.5 毫秒）。下单走专用的、一直热着的连接。
   信号到发单之间不查任何东西：要查的（深度、保证金、nonce、限频额度、行情是否新鲜）用的都是本地已有的数。
   exec_mode = hl_first（默认）：先发 Entropy，按它**实际成交了多少**再发 Lighter —— Entropy 没成交 / 只成交一部分
-    都不会留下单腿。Lighter 那条腿晚发一个 Entropy 往返（16～34ms）；它本来就要等交易所 300ms 才撮合。
-  exec_mode = both：两条腿同时发。Entropy 只成交一部分时两边数量对不上，就是单腿。
+    都不会留下单腿。Lighter 那条腿晚发一个 Entropy 下单到确认的时间（实盘中位约 0.75 秒）。
+  exec_mode = both：两条腿同时发。Entropy 没成交 / 只成交一部分就是单腿；紧限价开着时不生效。
+
+Entropy 紧限价（tight，默认开）
+  实盘 256 次开仓 + 210 次平仓拆开看：丢的价九成在 Entropy 那条腿（开仓平均 4.4～5.0bp、平仓 3.7～3.9bp），
+  Lighter 只丢 0.2～0.6bp。原因是看到的 Entropy 价已经是 0.23 秒前的，单子到的时候它已经改价，宽限价照样成交在新价上。
+  所以 Entropy 那张单的限价就定在信号那一刻看到的价（± hl_tol_bp）：价还在才成交；不在就不成交，这一单作废 ——
+  没有仓位、没有手续费，Lighter 不发。开仓、平仓都这样；平仓作废 = 这一单原样留着，下次信号再试。
+  Lighter 那条腿照旧用宽限价（slippage_bp）保证成交。「立即全平」两边都用宽限价。
 
 单腿 = 异常 = 自己停
   发单前先在本地把会导致单腿的情况挡掉（_preflight）。发了之后只要两条腿的成交量对不上、或者有一条腿结果不明，
@@ -168,6 +175,15 @@ class Plan:
     normal_bp: Optional[float] = None
     lot: Optional[Position] = None
     mark: Optional[Mark] = None
+    hl_sig: float = 0.0       # 信号那一刻这条腿按盘口能成交的价（紧限价就定在它上面；也用来算每条腿丢了多少）
+    lt_sig: float = 0.0
+
+
+def leg_slip_bp(sig_px: float, fill_px: float, is_buy: bool) -> Optional[float]:
+    """成交价比信号那一刻看到的价差多少 bp；正数 = 对我们更差。"""
+    if not sig_px or not fill_px:
+        return None
+    return round(((fill_px - sig_px) if is_buy else (sig_px - fill_px)) / sig_px * 1e4, 3)
 
 
 class Engine:
@@ -527,34 +543,48 @@ class Engine:
             self._fire(plan)
             return
 
+    def _tight(self, reason: str = "") -> bool:
+        """这一单的 Entropy 腿用不用紧限价。「立即全平」一定要平掉，不用。"""
+        return bool(self.s.tight) and reason != "flatten"
+
+    def _hl_slip(self, reason: str = "") -> float:
+        return self.s.hl_tol_bp if self._tight(reason) else self.s.slippage_bp
+
+    def _both_legs(self, reason: str = "") -> bool:
+        """两条腿同时发：紧限价下 Entropy 经常不成交，同时发会留下 Lighter 单腿，所以只能先 Entropy。"""
+        return self.s.exec_mode == "both" and not self._tight(reason)
+
     def _open_plan(self, view: EntryView, qty: Decimal, hl_book: LocalBook, lt_book: LocalBook, ref: float,
                    normal_bp: Optional[float], skew_ms: float, signal_ns: int) -> Optional[Plan]:
-        slip = self.s.slippage_bp
         hl_buy = view.direction == LONG_HL
         lt_buy = view.direction == LONG_LT
-        hl_limit = self._limit(hl_book, hl_buy, float(qty), slip)
-        lt_limit = self._limit(lt_book, lt_buy, float(qty), slip)
-        if hl_limit is None or lt_limit is None:
+        hl_limit = self._limit(hl_book, hl_buy, float(qty), self._hl_slip())
+        lt_limit = self._limit(lt_book, lt_buy, float(qty), self.s.slippage_bp)
+        hl_sig = self._limit(hl_book, hl_buy, float(qty), 0.0)
+        lt_sig = self._limit(lt_book, lt_buy, float(qty), 0.0)
+        if hl_limit is None or lt_limit is None or hl_sig is None or lt_sig is None:
             return None
         return Plan(kind="open", direction=view.direction, qty_hl=qty, qty_lt=qty, hl_buy=hl_buy, lt_buy=lt_buy,
                     hl_limit=hl_limit, lt_limit=lt_limit, ref=ref, signal_ns=signal_ns, skew_ms=skew_ms,
-                    view=view, normal_bp=normal_bp)
+                    view=view, normal_bp=normal_bp, hl_sig=float(hl_sig), lt_sig=float(lt_sig))
 
     def _close_plan(self, lot: Position, hl_book: LocalBook, lt_book: LocalBook, reason: str, skew_ms: float,
                     signal_ns: int, mark: Optional[Mark]) -> Optional[Plan]:
         if lot.qty_hl <= 0 or lot.qty_lt <= 0:
             return None
-        slip = self.s.slippage_bp
         hl_buy = lot.direction == LONG_LT       # Entropy 腿是空 → 买回
         lt_buy = lot.direction == LONG_HL
-        hl_limit = self._limit(hl_book, hl_buy, float(lot.qty_hl), slip)
-        lt_limit = self._limit(lt_book, lt_buy, float(lot.qty_lt), slip)
+        hl_limit = self._limit(hl_book, hl_buy, float(lot.qty_hl), self._hl_slip(reason))
+        lt_limit = self._limit(lt_book, lt_buy, float(lot.qty_lt), self.s.slippage_bp)
+        hl_sig = self._limit(hl_book, hl_buy, float(lot.qty_hl), 0.0)
+        lt_sig = self._limit(lt_book, lt_buy, float(lot.qty_lt), 0.0)
         hl_mid, lt_mid = hl_book.mid(), lt_book.mid()
-        if hl_limit is None or lt_limit is None or hl_mid is None or lt_mid is None:
+        if hl_limit is None or lt_limit is None or hl_sig is None or lt_sig is None or hl_mid is None or lt_mid is None:
             return None
         return Plan(kind="close", direction=lot.direction, qty_hl=lot.qty_hl, qty_lt=lot.qty_lt, hl_buy=hl_buy,
                     lt_buy=lt_buy, hl_limit=hl_limit, lt_limit=lt_limit, ref=(hl_mid + lt_mid) / 2.0,
-                    signal_ns=signal_ns, skew_ms=skew_ms, reason=reason, lot=lot, mark=mark)
+                    signal_ns=signal_ns, skew_ms=skew_ms, reason=reason, lot=lot, mark=mark,
+                    hl_sig=float(hl_sig), lt_sig=float(lt_sig))
 
     # ================================================================ 发单前的本地检查（从源头挡单腿）
     def _margin_short(self) -> str:
@@ -621,7 +651,7 @@ class Engine:
         reduce_only = plan.kind == "close"
         t_hl = asyncio.ensure_future(self.hl.place_ioc(pair, plan.hl_buy, plan.qty_hl, plan.hl_limit, reduce_only))
         t_lt = None
-        if self.s.exec_mode != "hl_first":
+        if self._both_legs(plan.reason):
             t_lt = asyncio.ensure_future(self.lt.place_ioc(pair, plan.lt_buy, plan.qty_lt, plan.lt_limit, reduce_only))
         fire_ms = (time.monotonic_ns() - plan.signal_ns) / 1e6 if plan.signal_ns else 0.0
         return t_hl, t_lt, fire_ms
@@ -712,7 +742,9 @@ class Engine:
         self.last_order = {"at": beijing(time.time()), "kind": plan.kind, "fire_ms": round(fire_ms, 2),
                            "skew_ms": round(plan.skew_ms, 2), "legs": dicts}
         self.store.event("order", symbol=pair.symbol, action=plan.kind, direction=plan.direction, reason=plan.reason,
-                         fire_ms=round(fire_ms, 2), skew_ms=round(plan.skew_ms, 2), exec_mode=self.s.exec_mode,
+                         fire_ms=round(fire_ms, 2), skew_ms=round(plan.skew_ms, 2),
+                         exec_mode="both" if self._both_legs(plan.reason) else "hl_first", tight=self._tight(plan.reason),
+                         sig={"hl": plan.hl_sig, "lt": plan.lt_sig},
                          signal=plan.view.view() if plan.view else None, mark=plan.mark.view() if plan.mark else None,
                          normal_bp=plan.normal_bp, hl_lag_p50=round(self.lag.p50), legs=dicts)
         if plan.kind == "close" and plan.lot is not None:
@@ -733,7 +765,8 @@ class Engine:
                 else:
                     self._note(f"下单被拒（两边都没成交，没有留下仓位）：{detail}", "error")
             else:
-                log.info("%s %s：两条腿都没成交，什么都没发生", pair.symbol, "开仓" if plan.kind == "open" else "平仓")
+                log.info("%s %s：%s，什么都没发生", pair.symbol, "开仓" if plan.kind == "open" else "平仓",
+                         "Entropy 按信号价没成交，这一单作废" if self._tight(plan.reason) else "两条腿都没成交")
             return
         self.rejects = 0
         dust = self.s.dust_usd
@@ -771,7 +804,9 @@ class Engine:
             extra={"legs": dicts, "open_skew_ms": round(plan.skew_ms, 2), "open_fire_ms": round(fire_ms, 2),
                    "open_hl_ms": round(hl_leg.done_ms, 1), "open_lt_ms": round(lt_leg.done_ms, 1),
                    "open_qty_hl": str(hl_f), "open_qty_lt": str(lt_f),
-                   "open_notional": (hl_value + lt_value) / 2.0})
+                   "open_notional": (hl_value + lt_value) / 2.0,
+                   "open_hl_slip_bp": leg_slip_bp(plan.hl_sig, hl_px, plan.hl_buy),
+                   "open_lt_slip_bp": leg_slip_bp(plan.lt_sig, lt_px, plan.lt_buy)})
         self.lots.append(lot)
         self.totals["opens"] += 1
         for key in ("entropy", "lighter"):          # 余额 20 秒才读一次：这一单占掉的保证金先在本地扣掉，别等读数
@@ -787,7 +822,8 @@ class Engine:
 
     def _apply_close_fills(self, lot: Position, hl_f: Decimal, lt_f: Decimal, dicts: List[Dict[str, Any]],
                            plan: Plan) -> None:
-        lot.extra.setdefault("legs", []).extend(dicts)
+        # 没成交的腿不进这一单的记录（紧限价下作废是常态，完整记录在 events.jsonl 里）
+        lot.extra.setdefault("legs", []).extend(d for d in dicts if Decimal(str(d.get("qty") or "0")) > 0)
         before = lot.max_qty
         lot.qty_hl = max(lot.qty_hl - hl_f, Decimal(0))
         lot.qty_lt = max(lot.qty_lt - lt_f, Decimal(0))
@@ -798,6 +834,10 @@ class Engine:
         lot.extra["close_hl_ms"] = hl_leg["done_ms"] if hl_leg else ""
         lot.extra["close_lt_ms"] = lt_leg["done_ms"] if lt_leg else ""
         lot.extra["close_signal_net_bp"] = plan.mark.net_bp if plan.mark else None
+        if hl_f > 0 and hl_leg and hl_leg.get("px"):
+            lot.extra["close_hl_slip_bp"] = leg_slip_bp(plan.hl_sig, float(hl_leg["px"]), plan.hl_buy)
+        if lt_f > 0 and lt_leg and lt_leg.get("px"):
+            lot.extra["close_lt_slip_bp"] = leg_slip_bp(plan.lt_sig, float(lt_leg["px"]), plan.lt_buy)
 
     @staticmethod
     def _cashflow(legs: List[Dict[str, Any]]) -> Tuple[float, float, bool, Dict[str, Decimal]]:
@@ -851,6 +891,8 @@ class Engine:
             "open_hl_ms": extra.get("open_hl_ms", ""), "open_lt_ms": extra.get("open_lt_ms", ""),
             "close_hl_ms": extra.get("close_hl_ms", ""), "close_lt_ms": extra.get("close_lt_ms", ""),
             "note": ("" if flat else "现金流两边没归零，盈亏数不可信") + ("接管的仓位，开仓价是交易所均价" if lot.adopted else ""),
+            **{key: "" if extra.get(key) is None else extra[key]
+               for key in ("open_hl_slip_bp", "open_lt_slip_bp", "close_hl_slip_bp", "close_lt_slip_bp")},
         }
         try:
             self.store.trade(row)

@@ -232,10 +232,12 @@ ol{margin:6px 0 0 18px;padding:0;color:#aab4c3}
 <label>Entropy 手续费返还（%）</label><input data-k="fee_rebate_pct" inputmode="decimal">
 <div class="note">你能拿到的返佣占所付手续费的百分比（比如 80）。返佣是事后发的，这里只是算利润时把它算进去。</div>
 <details><summary>高级参数（一般不用动）</summary>
-<label>下单方式</label><select data-k="exec_mode"><option value="hl_first">先 Entropy，按它实际成交的量再发 Lighter（默认，不容易单腿）</option><option value="both">两条腿同时发（Lighter 早 20 多毫秒；Entropy 只成交一部分就会单腿）</option></select>
+<label>下单方式</label><select data-k="exec_mode"><option value="hl_first">先 Entropy，按它实际成交的量再发 Lighter（默认，不容易单腿）</option><option value="both">两条腿同时发（Entropy 没成交 / 只成交一部分就会单腿；实盘对比没有改善；紧限价勾着时不生效）</option></select>
+<label><input type="checkbox" data-k="tight">Entropy 紧限价（Entropy 那张单的限价 = 信号那一刻看到的价：价还在才成交，不在这一单作废，不花钱、不留仓位；开仓平仓都这样，「立即全平」除外。不勾 = Entropy 也用下面的限价保护，保证成交但会丢价）</label>
+<label>Entropy 限价余量（bp，0 = 严格按看到的价；填 1 = 允许差 1bp，成交多一点、每条腿多丢最多 1bp）</label><input data-k="hl_tol_bp" inputmode="decimal">
 <div class="row">
 <div><label>同步窗口（毫秒）</label><input data-k="sync_ms"></div>
-<div><label>限价保护（bp）</label><input data-k="slippage_bp"></div>
+<div><label>限价保护（bp，Lighter 腿和立即全平用）</label><input data-k="slippage_bp"></div>
 </div>
 <label><input type="checkbox" data-k="two_way">两个方向的信号都做（手里有单时，反方向的信号来了就平掉一单，这一单亏着也平；不勾 = 只等手里的单自己够门槛才平，价差不回来会一直卡着）</label>
 <label><input type="checkbox" data-k="lag_guard">防假同步（Entropy 行情到手已经慢了 0.2～0.4 秒，按交易所时间戳对齐后信号也成立才下单）</label>
@@ -437,7 +439,7 @@ function render(d) {
     ['信号→发单 (ms)', lat.fire_ms_p50 === null ? '<span class="dim">–</span>' : `${lat.fire_ms_p50} <span class="dim">最慢 ${lat.fire_ms_max}</span>`],
     ['Entropy 行情延迟 P50/P90', `${lat.hl_lag_p50} / ${lat.hl_lag_p90} ms`],
     ['同步样本 / 信号 / 发单', `${c.sync} / ${c.signals} / ${c.fired}`], ['假信号 / 本地检查拦下', `${c.phantom} / ${c.blocked}`],
-    ['两腿都没成交 / 异常停机', `${t.misses} / ${t.halts}`],
+    ['没成交作废 / 异常停机', `${t.misses} / ${t.halts}`],
   ].concat(lt.rest_limit ? [['Lighter 限频（近 1 分钟）', `请求 ${lt.requests_1m}/${lt.rest_limit} · 下单 ${lt.orders_1m}/${lt.tx_limit}`]] : []).map(([k, v]) => `<div class="card"><span>${k}</span><b>${v}</b></div>`).join('');
   const m = e.market || {}, views = m.views || [];
   const view = dir => views.find(x => x.direction === dir) || {};

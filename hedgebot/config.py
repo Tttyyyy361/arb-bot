@@ -81,6 +81,7 @@ NUMBERS = {
     "fee_rebate_pct": (float, 0.0, 0.0, 100.0, "Entropy 手续费返还"),
     "sync_ms": (float, 5.0, 0.1, 5000.0, "同步窗口"),
     "slippage_bp": (float, 20.0, 0.5, 500.0, "限价保护"),
+    "hl_tol_bp": (float, 0.0, 0.0, 20.0, "Entropy 限价余量"),
     "baseline_samples": (int, 1000, 50, 20000, "基准样本数"),
     "baseline_interval_ms": (int, 500, 50, 60000, "采样间隔"),
     "cooldown_ms": (int, 1000, 0, 600000, "两单间隔"),
@@ -104,9 +105,14 @@ class Settings:
     leverage: int = 3
     fee_rebate_pct: float = 0.0        # Entropy 手续费事后返还的比例（占你付的手续费的百分比）；只用来算利润
     # hl_first（默认）= 先发 Entropy，按它实际成交了多少再发 Lighter：Entropy 没成交 / 只成交一部分都不会留下单腿。
-    #   Lighter 那条腿晚发一个 Entropy 下单往返（实测 16～34ms）；Lighter 标准账户本来就要等 300ms 才撮合。
-    # both = 两条腿同时发：Lighter 那条腿早这 20 多毫秒，但 Entropy 只成交一部分时两边数量对不上（单腿）。
+    #   Lighter 那条腿晚发一个 Entropy 下单到确认的时间（实盘中位约 0.75 秒）。
+    # both = 两条腿同时发：Entropy 没成交 / 只成交一部分时就是单腿。实盘 120 次对比没有改善（丢价的是 Entropy 那条腿）。
+    #   tight 开着时不生效（紧限价下 Entropy 经常不成交，只能先 Entropy）。
     exec_mode: str = "hl_first"
+    # Entropy 紧限价（默认开）：Entropy 那张单的限价 = 信号那一刻看到的价（± hl_tol_bp）。价还在才成交，不在这一单作废
+    #   （没有仓位、没有手续费，Lighter 不发）。开仓、平仓都这样；「立即全平」不走这套。关掉 = Entropy 也用 slippage_bp。
+    tight: bool = True
+    hl_tol_bp: float = 0.0             # 紧限价允许比看到的价差多少 bp；0 = 严格按看到的价
     sync_ms: float = 5.0               # 两家最新行情的到达时间差 <= 它才算同步样本
     lag_guard: bool = True             # 防假同步
     two_way: bool = True               # 手里有单时反方向的信号也做：平掉一单（亏着也平）；关掉 = 只等这一单自己够门槛
@@ -144,7 +150,7 @@ class Settings:
                 if value not in CHOICES[key]:
                     raise ConfigError(f"{key} 只能是 {' / '.join(CHOICES[key])}")
                 out[key] = value
-            elif key in ("lag_guard", "two_way"):
+            elif key in ("lag_guard", "two_way", "tight"):
                 out[key] = bool(value)
             elif key == "symbol":
                 text = str(value or "").strip().upper()

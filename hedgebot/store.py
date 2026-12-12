@@ -22,6 +22,8 @@ TRADE_COLUMNS = [
     "hl_open_px", "lt_open_px", "hl_close_px", "lt_close_px",
     "signal_close_net_bp", "gross_usd", "fee_usd", "net_usd", "net_bp", "fee_estimated",
     "close_reason", "open_skew_ms", "open_fire_ms", "open_hl_ms", "open_lt_ms", "close_hl_ms", "close_lt_ms", "note",
+    # 每条腿各丢了多少（成交价比信号那一刻看到的价差多少 bp，正数 = 更差）
+    "open_hl_slip_bp", "open_lt_slip_bp", "close_hl_slip_bp", "close_lt_slip_bp",
 ]
 
 SAMPLE_COLUMNS = [
@@ -46,6 +48,7 @@ class Store:
         self.events_path = os.path.join(self.dir, "events.jsonl")
         self.trades_path = os.path.join(self.dir, "trades.csv")
         self._events = open(self.events_path, "a", encoding="utf-8", buffering=1)
+        self._upgrade_trades()
         self._sample_day = ""
         self._sample_file = None
         self._sample_writer = None
@@ -70,6 +73,25 @@ class Store:
         return row
 
     # ---- 周期 ----
+    def _upgrade_trades(self) -> None:
+        """旧版本写的 trades.csv 列少：把表头换成现在的（旧行缺的列留空），不然新行会和旧表头对不上。"""
+        try:
+            with open(self.trades_path, "r", encoding="utf-8", newline="") as f:
+                header = next(csv.reader(f), None)
+                if not header or header == TRADE_COLUMNS or not set(header) <= set(TRADE_COLUMNS):
+                    return
+                f.seek(0)
+                rows = list(csv.DictReader(f))
+            tmp = self.trades_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=TRADE_COLUMNS, extrasaction="ignore")
+                writer.writeheader()
+                for row in rows:
+                    writer.writerow({k: row.get(k) or "" for k in TRADE_COLUMNS})
+            os.replace(tmp, self.trades_path)
+        except (OSError, csv.Error):
+            pass
+
     def trade(self, row: Dict[str, Any]) -> None:
         new = not os.path.exists(self.trades_path) or os.path.getsize(self.trades_path) == 0
         with open(self.trades_path, "a", encoding="utf-8", newline="") as f:

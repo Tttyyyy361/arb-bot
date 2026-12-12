@@ -21,8 +21,8 @@ from .store import Store
 
 log = logging.getLogger("hedgebot.app")
 
-PAPER_LATENCY_HL_MS = 250.0     # 纸面：模拟 Entropy 下单到撮合的延迟
-PAPER_LATENCY_LT_MS = 350.0     # 纸面：模拟 Lighter 下单到撮合的延迟（标准账户有约 300ms 的固定延迟）
+PAPER_LATENCY_HL_MS = 750.0     # 纸面：模拟 Entropy 下单到确认的延迟（实盘 466 次中位 742ms）
+PAPER_LATENCY_LT_MS = 320.0     # 纸面：模拟 Lighter 下单到确认的延迟（标准账户固定延迟 300ms，实盘中位 319ms）
 
 
 class App:
