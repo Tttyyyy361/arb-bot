@@ -70,7 +70,7 @@ class FakeBroker(Broker):
             result.status = UNKNOWN
             self._apply(pair.symbol, qty if is_buy else -qty, float(limit_px))
         else:
-            result.detail = "脚本：" + kind
+            result.detail = step[1] if not isinstance(step, str) and len(step) > 1 else "脚本：" + kind
         return result
 
     def _apply(self, symbol, delta, price):
@@ -525,6 +525,51 @@ class HaltTest(EngineCase):
         self.assertEqual(float(row["open_hl_slip_bp"]), 0.0)
         self.assertAlmostEqual(float(row["open_lt_slip_bp"]), 0.01 / 100.02 * 1e4, places=2)   # Lighter 买贵了 1 分
         self.assertEqual((float(row["close_hl_slip_bp"]), float(row["close_lt_slip_bp"])), (0.0, 0.0))
+
+    MIN_VALUE = (REJECTED, "Order must have minimum value of $10. asset=200014")
+
+    async def test_leftover_under_the_exchange_minimum_is_merged_into_another_unit(self):
+        engine = await self.open_with([(FILLED, 100.20), (FILLED, 100.20), (PARTIAL, "0.4", 100.03)],
+                                      [(FILLED, 100.02), (FILLED, 100.02), (FILLED, 100.00), (FILLED, 100.00)])
+        await self.signal(100.20, 100.22)
+        self.assertEqual([l.qty_hl for l in engine.lots], [Decimal("0.499"), Decimal("0.499")])
+        await self.signal(100.01, 100.03)               # 平第一单，Entropy 只成交 0.4：剩 0.099 ≈ 9.9 美元
+        self.assertEqual([l.qty_hl for l in engine.lots], [Decimal("0.099"), Decimal("0.499")])
+        self.assertEqual(self.lt.orders[-1]["qty"], Decimal("0.4"))
+        await self.signal(100.01, 100.03)               # 零头并进另一单，一起平掉（0.598 ≈ 60 美元，交易所收）
+        self.assertEqual(self.hl.orders[-1]["qty"], Decimal("0.598"))
+        self.assertEqual((engine.lots, engine.state), ([], RUNNING))
+        self.assertEqual((await self.hl.positions(), await self.lt.positions()), ({}, {}))
+        rows = self.trades()
+        self.assertEqual(len(rows), 1)                  # 两单并成一单记账，现金流归零、盈亏可信
+        self.assertEqual((rows[0]["qty_hl"], rows[0]["note"]), ("0.998", ""))
+
+    async def test_a_lone_unit_too_small_to_close_is_parked_not_an_incident(self):
+        engine = await self.open_with([(PARTIAL, "0.05", 100.20), self.MIN_VALUE, (FILLED, 100.20)],
+                                      [(FILLED, 100.02)] * 3 + [(FILLED, 100.00)] * 4)
+        self.assertEqual([l.qty_hl for l in engine.lots], [Decimal("0.05")])       # 开仓只成交了 5 美元
+        await self.signal(100.01, 100.03)               # 该平了，交易所不收这么小的单
+        self.assertEqual((engine.state, engine.rejects, len(engine.lots)), (RUNNING, 0, 1))
+        self.assertIn("最小下单额", engine.alerts[0]["text"])
+        self.clock.now += 6
+        for _ in range(5):                              # 不再去碰它：不会一直被拒、不会停机
+            await self.signal(100.01, 100.03)
+        self.assertEqual((len(self.hl.orders), engine.state), (2, RUNNING))
+        await self.signal(100.20, 100.22)               # 同方向又开了一单
+        await self.signal(100.20, 100.22)
+        self.assertEqual(sum(l.qty_hl for l in engine.lots) % Decimal("0.499"), Decimal("0.05"))
+        self.assertFalse(any(l.extra.get("unclosable") for l in engine.lots if l.qty_hl > Decimal("0.05")))
+        engine.s.max_units = 1
+        for _ in range(4):
+            await self.signal(100.01, 100.03)           # 并进去之后能平了
+        self.assertEqual((engine.lots, engine.state), ([], RUNNING))
+
+    async def test_flatten_stops_instead_of_hammering_an_unclosable_leftover(self):
+        engine = await self.open_with([(PARTIAL, "0.05", 100.20), self.MIN_VALUE], [])
+        engine.flatten()
+        await self.settle()
+        self.assertEqual((engine.state, len(engine.lots), len(self.hl.orders)), (STOPPED, 1, 2))
+        self.assertIn("手动平掉", engine.alerts[0]["text"])
 
     async def test_flatten_ignores_the_tight_limit(self):
         engine = await self.open_with([(FILLED, 100.20)], [(FILLED, 100.02)])

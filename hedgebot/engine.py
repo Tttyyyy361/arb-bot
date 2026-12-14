@@ -179,6 +179,10 @@ class Plan:
     lt_sig: float = 0.0
 
 
+# Hyperliquid 每张单至少 10 美元（数量 × 这张单自己的价），只减仓的平仓单也算。一单剩下不到这个数就单独平不掉。
+SMALL_LOT_USD = 11.0
+
+
 def leg_slip_bp(sig_px: float, fill_px: float, is_buy: bool) -> Optional[float]:
     """成交价比信号那一刻看到的价差多少 bp；正数 = 对我们更差。"""
     if not sig_px or not fill_px:
@@ -455,6 +459,7 @@ class Engine:
 
         if self.busy or self.state not in (RUNNING, DRAINING) or now < self.cooldown_until:
             return
+        self._merge_small_lots(ref)
         lots = self.lots
         fee_hl, fee_lt = float(pair.fee_hl), float(pair.fee_lt)
         # ---- 能不能平一单：挑现在平掉最赚的那一单 ----
@@ -470,7 +475,9 @@ class Engine:
             if best_quote is not None:
                 best_mark = mark_position(best, best_quote, fee_hl, fee_lt)
                 sym.last["close_mark"] = best_mark.view()
-                if best_mark.net_bp >= s.profit_bp:
+                if best.extra.get("unclosable"):        # 不到交易所最小下单额：等并进下一单，不去碰它
+                    best = best_mark = None
+                elif best_mark.net_bp >= s.profit_bp:
                     close_lot, close_mark = best, best_mark
                     close_excess = best_mark.net_bp - s.profit_bp
         # ---- 能不能再开一单；手里有单时，反方向的信号 = 平掉一单（两家都是净持仓，反向开仓本来就是平仓） ----
@@ -542,6 +549,51 @@ class Engine:
             self.block_note = ""
             self._fire(plan)
             return
+
+    def _merge_small_lots(self, ref_px: float) -> None:
+        """不到 SMALL_LOT_USD 的一单（只成交一部分留下的零头）单独平不掉：并进另一单，以后一起平。
+
+        「单」只是记账单位，两家交易所上本来就是合并的净持仓；并的时候成交记录也并过去，盈亏照实算在合并后的那一单上。
+        """
+        if len(self.lots) < 2 or ref_px <= 0:
+            return
+        for small in list(self.lots):
+            if small not in self.lots or small.max_qty * ref_px >= SMALL_LOT_USD:
+                continue
+            others = [lot for lot in self.lots if lot is not small and lot.direction == small.direction]
+            if not others:
+                continue
+            self._merge_lot(small, others[-1])
+
+    def _merge_lot(self, small: Position, into: Position) -> None:
+        hl_qty, lt_qty = into.qty_hl + small.qty_hl, into.qty_lt + small.qty_lt
+        weight_small, weight_into = small.max_qty, into.max_qty
+        notional_before = into.notional
+        if hl_qty > 0:
+            into.hl_px = (into.hl_px * float(into.qty_hl) + small.hl_px * float(small.qty_hl)) / float(hl_qty)
+        if lt_qty > 0:
+            into.lt_px = (into.lt_px * float(into.qty_lt) + small.lt_px * float(small.qty_lt)) / float(lt_qty)
+        if weight_small + weight_into > 0:
+            into.signal_entry_bp = (into.signal_entry_bp * weight_into + small.signal_entry_bp * weight_small) \
+                / (weight_small + weight_into)
+        into.qty_hl, into.qty_lt = hl_qty, lt_qty
+        into.fill_entry_bp = fill_entry_bp(into.direction, into.hl_px, into.lt_px)
+        into.open_fee_usd += small.open_fee_usd
+        into.fee_estimated = into.fee_estimated or small.fee_estimated
+        into.adopted = into.adopted or small.adopted
+        extra, other = into.extra, small.extra
+        extra.setdefault("legs", []).extend(other.get("legs") or [])
+        extra["open_notional"] = (float(extra.get("open_notional") or 0.0) or notional_before) \
+            + (float(other.get("open_notional") or 0.0) or small.notional)
+        for key, own in (("open_qty_hl", into.qty_hl - small.qty_hl), ("open_qty_lt", into.qty_lt - small.qty_lt)):
+            extra[key] = str(Decimal(str(extra.get(key) or own)) + Decimal(str(other.get(key) or "0")))
+        extra.pop("unclosable", None)
+        extra["merged"] = list(extra.get("merged") or []) + [small.id]
+        self.lots.remove(small)
+        self.store.event("merge", symbol=into.symbol, small=small.id, into=into.id, qty_hl=str(small.qty_hl),
+                         qty_lt=str(small.qty_lt))
+        log.info("%s：%s 只剩 %s（不到交易所 10 美元的最小下单额），并进 %s 一起平", into.symbol, small.id, small.qty_hl,
+                 into.id)
 
     def _tight(self, reason: str = "") -> bool:
         """这一单的 Entropy 腿用不用紧限价。「立即全平」一定要平掉，不用。"""
@@ -755,7 +807,15 @@ class Engine:
         if hl_f == 0 and lt_f == 0:
             self.totals["misses"] += 1
             rejected = [d for d in dicts if d["status"] == REJECTED]
-            if rejected:
+            if plan.kind == "close" and plan.lot is not None \
+                    and any("minimum value" in str(d.get("detail") or "").lower() for d in rejected):
+                # 这一单太小，交易所不收（不是出了事）：不算连续被拒、不停机，标出来不再去碰，等并进下一单
+                plan.lot.extra["unclosable"] = True
+                self.cooldown_until = time.time() + 5
+                self._note(f"{pair.symbol} 有一单只剩 {plan.lot.qty_hl}，不到交易所 10 美元的最小下单额，单独平不掉。两边还对冲着。"
+                           "下一次同方向开仓时会自动并进新的一单一起平；想现在清掉，到两家交易所手动平掉，再点「重新核对」。",
+                           "error")
+            elif rejected:
                 self.rejects += 1
                 self.cooldown_until = time.time() + 15
                 detail = "；".join(f"{VENUE_NAMES[d['v']]}：{d['detail']}" for d in rejected)
@@ -1156,6 +1216,12 @@ class Engine:
             if self.busy:
                 await asyncio.sleep(0.05)
                 continue
+            self._merge_small_lots(self.lots[-1].hl_px)
+            if self.lots[-1].extra.get("unclosable"):       # 剩下的不到最小下单额，交易所不收：别反复发
+                self.state = STOPPED
+                self._note("全部平仓没做完，已停止：剩下的一单不到交易所 10 美元的最小下单额，平不掉（两边还对冲着）。"
+                           "到两家交易所手动平掉，再点「重新核对」。", "error")
+                break
             sym = self.syms.get(self.lots[-1].symbol)
             plan = None
             if sym is not None:
